@@ -32,6 +32,7 @@
 mod coding;
 pub mod quorum;
 mod shape;
+pub mod verified_path;
 mod verify_core;
 
 use blake3_servil_core::Mode;
@@ -115,12 +116,7 @@ impl VerifyingKey {
 
     /// Verify a BLINCS wire signature over `(ctx, message)` in one pass (zero heap allocation).
     pub fn verify(&self, ctx: &[u8], message: &[u8], signature: &[u8]) -> Result<(), VerifyError> {
-        if ctx.len() > MAX_CTX_LEN {
-            return Err(VerifyError::ContextTooLong);
-        }
-        let hdr = verify_core::parse_and_validate_header(signature).ok_or(VerifyError::InvalidHeader)?;
-        verify_core::ensure_init();
-        if verify_core::verify_parsed(&self.0, &hdr, ctx, message, signature) { Ok(()) } else { Err(VerifyError::InvalidSignature) }
+        verified_path::verify_with_backend::<blincs_verify_kernels::DefaultVerifyBackend>(&self.0, ctx, message, signature)
     }
 
     /// Begin streaming verification over `(ctx, message)` without buffering `message`.

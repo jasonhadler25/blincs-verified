@@ -38,7 +38,12 @@ name = "blincs-verify"
 version = "0.1.0"
 dependencies = [
  "blake3-servil-core",
+ "blincs-verify-kernels",
 ]
+
+[[package]]
+name = "blincs-verify-kernels"
+version = "0.1.0"
 
 [[package]]
 name = "clocks"

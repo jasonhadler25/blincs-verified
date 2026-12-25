@@ -95,7 +95,10 @@ pub fn parse_and_validate_header(sig: &[u8]) -> Option<ParsedHeader> {
         return None;
     }
     let s4 = [sig[0], sig[1], sig[2], sig[3]];
-    let shape = Shape::from_bytes(s4).ok()?;
+    let shape = match Shape::from_bytes(s4) {
+        Ok(s) => s,
+        Err(_) => return None,
+    };
     if sig.len() != shape.sig_len() {
         return None;
     }
@@ -111,8 +114,14 @@ pub fn parse_and_validate_header(sig: &[u8]) -> Option<ParsedHeader> {
     };
     let mut p = [0u8; KEY_LEN];
     let mut r = [0u8; SALT_LEN];
-    p.copy_from_slice(&sig[hdr_len - 64..hdr_len - 32]);
-    r.copy_from_slice(&sig[hdr_len - 32..hdr_len]);
+    let p_off = hdr_len - 64;
+    let r_off = hdr_len - 32;
+    let mut i = 0usize;
+    while i < KEY_LEN {
+        p[i] = sig[p_off + i];
+        r[i] = sig[r_off + i];
+        i += 1;
+    }
     Some(ParsedHeader { shape, e_hi, p, r })
 }
 
@@ -531,9 +540,5 @@ pub fn verify_core_from_x(pub_th: &TreeHasher, vk: &[u8; VERIFYING_KEY_LEN], hdr
 /// Verify a single parsed signature against `(vk, ctx, msg)` on the stack (`0 B` heap).
 #[inline]
 pub fn verify_parsed(vk: &[u8; VERIFYING_KEY_LEN], hdr: &ParsedHeader, ctx: &[u8], msg: &[u8], sig: &[u8]) -> bool {
-    let pub_th = TreeHasher::new(Mode::Keyed(&hdr.p)).on_this_core();
-    let k_msg = derive_k_msg(&pub_th, vk, &hdr.r, hdr.shape, hdr.e_hi);
-    let d_msg = hash_framed_slice::<0>(&k_msg, ctx, msg);
-    let x = derive_x(&pub_th, &d_msg, &hdr.r);
-    verify_core_from_x(&pub_th, vk, hdr, &x, sig)
+    crate::verified_path::verify_parsed_with::<blincs_verify_kernels::DefaultVerifyBackend>(vk, hdr, ctx, msg, sig)
 }

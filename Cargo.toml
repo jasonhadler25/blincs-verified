@@ -1,5 +1,5 @@
 [workspace]
-members = [".", "crates/blincs-verify"]
+members = [".", "crates/blincs-verify", "crates/blincs-verify-kernels"]
 exclude = ["bench"]
 resolver = "3"
 

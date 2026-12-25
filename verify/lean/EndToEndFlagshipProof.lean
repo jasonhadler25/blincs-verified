@@ -1,0 +1,3351 @@
+/-
+  EndToEndFlagshipProof.lean — Complete end-to-end formal verification of flagship
+  `blincs_verify::VerifyingKey::verify()` (and parametric `verified_path.verify_with_backend B`)
+  against the independent mathematical BLINCS specification `BlincsSpec.verifySpec`.
+
+  Main theorems:
+    1. `rust_verify_with_backend_iff_spec` — for ANY backend `B` satisfying `VerifyBackendSound B`
+       (including `FastAarch64Backend` whose linked ARM64 NEON+SME2 binary kernels are Z3-proved
+       and `PureBackend` unconditionally Lean-proved):
+         `verified_path.verify_with_backend B vk ctx msg sig`
+         succeeds without panic/UB AND returns `Ok ()` **iff**
+         `BlincsSpec.verifySpec (bytesToList vk) (sliceToList ctx) (sliceToList msg) (sliceToList sig) = true`!
+    2. `rust_verifying_key_verify_iff_spec` — unconditionally proves the flagship
+       `VerifyingKey.verify` entrypoint (discharged via `pure_backend_sound`).
+-/
+import Aeneas
+import BlincsFlagshipVerify
+import BlincsSpec
+import BackendContract
+import PureBackendProof
+import ShapeAndTweaksProof
+import CodingProof
+import TreeHashProof
+
+open Aeneas Aeneas.Std Result
+open blincs_verify
+open BlincsFlagshipProof
+open BlincsPureBackendProof
+open BlincsShapeProof
+open BlincsCodingProof
+open BlincsTreeHashProof
+
+namespace BlincsEndToEndProof
+
+-- ========================================================================== --
+-- 1. Node Readers, Byte Packers, and KDF / VK Helpers                        --
+-- ========================================================================== --
+
+private theorem bytesToList_get {n : Std.Usize} (a : Array Std.U8 n) (k : Nat)
+    (hk : k < (bytesToList a).length) :
+    (bytesToList a)[k]'hk = u8ToUInt8 (a.val[k]'(by unfold bytesToList at hk; simpa using hk)) := by
+  unfold bytesToList; exact List.getElem_map _
+
+private theorem u64_ofNat_eq (x : Std.U64) (n : Nat) (hx : x.val = n) :
+    u64ToUInt64 x = UInt64.ofNat n := by
+  apply UInt64.eq_of_toBitVec_eq; apply BitVec.eq_of_toNat_eq
+  have hlt : n < 2 ^ 64 := by have := x.hBounds; rw [hx] at this; exact this
+  change x.val = n % 2 ^ 64
+  rw [hx, Nat.mod_eq_of_lt hlt]
+
+private theorem bind_wp {α β : Type} {x : Result α} {f : α → Result β} {P : α → Prop} {Q : β → Prop}
+    (hx : x ⦃ P ⦄) (hf : ∀ a, P a → f a ⦃ Q ⦄) : (x >>= f) ⦃ Q ⦄ := by
+  step with hx as ⟨a, ha⟩; exact hf a ha
+
+private theorem slice_idx_wp {α : Type} (s : Slice α) (i : Std.Usize) (hi : i.val < s.val.length) :
+    Slice.index_usize s i ⦃ v => v = s.val[i.val]'hi ⦄ := by
+  unfold Slice.index_usize; simp [hi]
+
+private theorem usize_add_lit_wp (off k : Std.Usize) (n : Nat) (hk : k.val = n) (h : off.val + n ≤ Usize.max) :
+    (off + k) ⦃ r => r.val = off.val + n ⦄ := by
+  have := Usize.add_spec (x := off) (y := k) (by omega)
+  simpa [hk] using this
+
+private theorem lt_of_add_le {a b c d : Nat} (h1 : a = b + c) (h2 : b + 16 ≤ d) (h3 : c < 16) : a < d := by omega
+
+@[step]
+theorem rust_read_node16_spec (slice : Slice Std.U8) (off : Std.Usize)
+    (hbound : off.val + 16 ≤ slice.val.length) :
+    verified_path.read_node16 slice off ⦃ out =>
+      bytesToList out = ((sliceToList slice).drop off.val).take 16 ⦄ := by
+  have hlen : slice.val.length ≤ Usize.max := by
+    have := (Slice.len slice).hBounds
+    have hl : (Slice.len slice).val = slice.val.length := rfl
+    have hum : Usize.max = 2 ^ UScalarTy.Usize.numBits - 1 := by simp [Usize.max, Usize.numBits]
+    omega
+  have hu : ∀ k (hk : k < 16), off.val + k ≤ Usize.max := by omega
+  unfold verified_path.read_node16
+  refine bind_wp (slice_idx_wp slice off (lt_of_add_le (Nat.add_zero off.val).symm hbound (by decide))) fun b0 hb0 => ?_
+  refine bind_wp (usize_add_lit_wp off 1#usize 1 rfl (hu 1 (by decide))) fun o1 ho1 => ?_
+  refine bind_wp (slice_idx_wp slice o1 (lt_of_add_le ho1 hbound (by decide))) fun b1 hb1 => ?_
+  refine bind_wp (usize_add_lit_wp off 2#usize 2 rfl (hu 2 (by decide))) fun o2 ho2 => ?_
+  refine bind_wp (slice_idx_wp slice o2 (lt_of_add_le ho2 hbound (by decide))) fun b2 hb2 => ?_
+  refine bind_wp (usize_add_lit_wp off 3#usize 3 rfl (hu 3 (by decide))) fun o3 ho3 => ?_
+  refine bind_wp (slice_idx_wp slice o3 (lt_of_add_le ho3 hbound (by decide))) fun b3 hb3 => ?_
+  refine bind_wp (usize_add_lit_wp off 4#usize 4 rfl (hu 4 (by decide))) fun o4 ho4 => ?_
+  refine bind_wp (slice_idx_wp slice o4 (lt_of_add_le ho4 hbound (by decide))) fun b4 hb4 => ?_
+  refine bind_wp (usize_add_lit_wp off 5#usize 5 rfl (hu 5 (by decide))) fun o5 ho5 => ?_
+  refine bind_wp (slice_idx_wp slice o5 (lt_of_add_le ho5 hbound (by decide))) fun b5 hb5 => ?_
+  refine bind_wp (usize_add_lit_wp off 6#usize 6 rfl (hu 6 (by decide))) fun o6 ho6 => ?_
+  refine bind_wp (slice_idx_wp slice o6 (lt_of_add_le ho6 hbound (by decide))) fun b6 hb6 => ?_
+  refine bind_wp (usize_add_lit_wp off 7#usize 7 rfl (hu 7 (by decide))) fun o7 ho7 => ?_
+  refine bind_wp (slice_idx_wp slice o7 (lt_of_add_le ho7 hbound (by decide))) fun b7 hb7 => ?_
+  refine bind_wp (usize_add_lit_wp off 8#usize 8 rfl (hu 8 (by decide))) fun o8 ho8 => ?_
+  refine bind_wp (slice_idx_wp slice o8 (lt_of_add_le ho8 hbound (by decide))) fun b8 hb8 => ?_
+  refine bind_wp (usize_add_lit_wp off 9#usize 9 rfl (hu 9 (by decide))) fun o9 ho9 => ?_
+  refine bind_wp (slice_idx_wp slice o9 (lt_of_add_le ho9 hbound (by decide))) fun b9 hb9 => ?_
+  refine bind_wp (usize_add_lit_wp off 10#usize 10 rfl (hu 10 (by decide))) fun o10 ho10 => ?_
+  refine bind_wp (slice_idx_wp slice o10 (lt_of_add_le ho10 hbound (by decide))) fun b10 hb10 => ?_
+  refine bind_wp (usize_add_lit_wp off 11#usize 11 rfl (hu 11 (by decide))) fun o11 ho11 => ?_
+  refine bind_wp (slice_idx_wp slice o11 (lt_of_add_le ho11 hbound (by decide))) fun b11 hb11 => ?_
+  refine bind_wp (usize_add_lit_wp off 12#usize 12 rfl (hu 12 (by decide))) fun o12 ho12 => ?_
+  refine bind_wp (slice_idx_wp slice o12 (lt_of_add_le ho12 hbound (by decide))) fun b12 hb12 => ?_
+  refine bind_wp (usize_add_lit_wp off 13#usize 13 rfl (hu 13 (by decide))) fun o13 ho13 => ?_
+  refine bind_wp (slice_idx_wp slice o13 (lt_of_add_le ho13 hbound (by decide))) fun b13 hb13 => ?_
+  refine bind_wp (usize_add_lit_wp off 14#usize 14 rfl (hu 14 (by decide))) fun o14 ho14 => ?_
+  refine bind_wp (slice_idx_wp slice o14 (lt_of_add_le ho14 hbound (by decide))) fun b14 hb14 => ?_
+  refine bind_wp (usize_add_lit_wp off 15#usize 15 rfl (hu 15 (by decide))) fun o15 ho15 => ?_
+  refine bind_wp (slice_idx_wp slice o15 (lt_of_add_le ho15 hbound (by decide))) fun b15 hb15 => ?_
+  apply wp_ok
+  have h16 : (((sliceToList slice).drop off.val).take 16).length = 16 := by
+    rw [List.length_take, List.length_drop, sliceToList_length]; exact Nat.min_eq_left (Nat.le_sub_of_add_le' hbound)
+  apply bytesToList_ext 16 rfl h16
+  intro k hk
+  rw [List.getElem_take, List.getElem_drop]
+  have hrm : (sliceToList slice)[off.val + k]'(by rw [sliceToList_length]; exact lt_of_add_le rfl hbound hk) =
+      u8ToUInt8 (slice.val[off.val + k]'(lt_of_add_le rfl hbound hk)) := by unfold sliceToList; exact List.getElem_map _
+  rw [hrm]
+  have hget : ∀ (l : List Std.U8) (hl : l.length = 16) (i : Nat) (hi : i < 16),
+      (Array.make 16#usize l hl).val[i]'(by rw [Array.make_val, hl]; exact hi) = l[i]'(by rw [hl]; exact hi) := by
+    intro l hl i hi; simp [Array.make_val]
+  match k, hk with
+  | 0, h => rw [hget _ _ 0 h, hb0]; rfl
+  | 1, h => rw [hget _ _ 1 h, hb1]; congr 1; simp only [ho1]; rfl
+  | 2, h => rw [hget _ _ 2 h, hb2]; congr 1; simp only [ho2]; rfl
+  | 3, h => rw [hget _ _ 3 h, hb3]; congr 1; simp only [ho3]; rfl
+  | 4, h => rw [hget _ _ 4 h, hb4]; congr 1; simp only [ho4]; rfl
+  | 5, h => rw [hget _ _ 5 h, hb5]; congr 1; simp only [ho5]; rfl
+  | 6, h => rw [hget _ _ 6 h, hb6]; congr 1; simp only [ho6]; rfl
+  | 7, h => rw [hget _ _ 7 h, hb7]; congr 1; simp only [ho7]; rfl
+  | 8, h => rw [hget _ _ 8 h, hb8]; congr 1; simp only [ho8]; rfl
+  | 9, h => rw [hget _ _ 9 h, hb9]; congr 1; simp only [ho9]; rfl
+  | 10, h => rw [hget _ _ 10 h, hb10]; congr 1; simp only [ho10]; rfl
+  | 11, h => rw [hget _ _ 11 h, hb11]; congr 1; simp only [ho11]; rfl
+  | 12, h => rw [hget _ _ 12 h, hb12]; congr 1; simp only [ho12]; rfl
+  | 13, h => rw [hget _ _ 13 h, hb13]; congr 1; simp only [ho13]; rfl
+  | 14, h => rw [hget _ _ 14 h, hb14]; congr 1; simp only [ho14]; rfl
+  | 15, h => rw [hget _ _ 15 h, hb15]; congr 1; simp only [ho15]; rfl
+  | k + 16, hk => exact absurd hk (Nat.not_lt_of_ge (Nat.le_add_left 16 k))
+
+@[step]
+theorem rust_pack_pair16_spec (a b : Array Std.U8 16#usize) :
+    verified_path.pack_pair16 a b ⦃ out =>
+      bytesToList out = bytesToList a ++ bytesToList b ⦄ := by
+  unfold verified_path.pack_pair16 verified_path.pack_pair16_loop
+  have hmax := usize_max_ge
+  have hN : shape.N.val = 16 := by unfold shape.N; rfl
+  apply loop.spec_decr_nat
+    (inv := fun p => ∃ (hi : p.2.val ≤ 16),
+      ∀ k (hk : k < p.2.val),
+        p.1.val[k]'(by have h : p.1.val.length = 32 := p.1.property; omega) =
+          a.val[k]'(by have h : a.val.length = 16 := a.property; omega) ∧
+        p.1.val[16 + k]'(by have h : p.1.val.length = 32 := p.1.property; omega) =
+          b.val[k]'(by have h : b.val.length = 16 := b.property; omega))
+    (measure := fun p => 16 - p.2.val)
+  · intro ⟨out, i⟩ ⟨hi, hinv⟩; dsimp only at hi hinv
+    unfold verified_path.pack_pair16_loop.body
+    by_cases hlt : i < shape.N
+    · simp only [hlt, ↓reduceIte]; have hiv : i.val < 16 := by have : i.val < shape.N.val := hlt; omega
+      step as ⟨x, hx⟩; step as ⟨out1, hout1⟩; step as ⟨y, hy⟩
+      step as ⟨i3, hi3⟩; step as ⟨out2, hout2⟩; step as ⟨i4, hi4⟩
+      refine ⟨⟨by omega, ?_⟩, by omega⟩
+      intro k hk
+      by_cases hki : k = i.val
+      · subst hki
+        constructor
+        · rw [hout2, array_set_get_ne _ _ _ _ _ (by omega), hout1, array_set_get_self, hx]
+        · have hidx : 16 + i.val = i3.val := by omega
+          have hset := array_set_get_self out1 i3 y (by have h : (out1.set i3 y).val.length = 32 := (out1.set i3 y).property; omega)
+          rw [hout2]; simp only [hidx]; rw [hset, hy]
+      · constructor
+        · rw [hout2, array_set_get_ne _ _ _ _ _ (by omega), hout1, array_set_get_ne _ _ _ _ _ (by omega)]
+          exact (hinv k (by omega)).1
+        · rw [hout2, array_set_get_ne _ _ _ _ _ (by omega), hout1, array_set_get_ne _ _ _ _ _ (by omega)]
+          exact (hinv k (by omega)).2
+    · simp only [hlt, ↓reduceIte]; apply wp_ok; dsimp only
+      have hi16 : i.val = 16 := by have : ¬ (i.val < shape.N.val) := hlt; omega
+      apply bytesToList_ext 32 rfl (by simp)
+      intro k hk
+      by_cases h16 : k < 16
+      · rw [List.getElem_append_left (by simp; omega), bytesToList_get, (hinv k (by omega)).1]
+      · rw [List.getElem_append_right (by simp; omega), bytesToList_get]
+        simp only [bytesToList_len16]
+        have h := (hinv (k - 16) (by omega)).2
+        have hadd : 16 + (k - 16) = k := by omega
+        simp only [hadd] at h; rw [h]
+  · exact ⟨Nat.zero_le _, fun k hk => absurd hk (Nat.not_lt_zero k)⟩
+
+@[step]
+theorem rust_pack_triple16_spec (a b c : Array Std.U8 16#usize) :
+    verified_path.pack_triple16 a b c ⦃ out =>
+      bytesToList out = bytesToList a ++ bytesToList b ++ bytesToList c ⦄ := by
+  unfold verified_path.pack_triple16 verified_path.pack_triple16_loop
+  have hmax := usize_max_ge
+  have hN : shape.N.val = 16 := by unfold shape.N; rfl
+  apply loop.spec_decr_nat
+    (inv := fun p => ∃ (hi : p.2.val ≤ 16),
+      ∀ k (hk : k < p.2.val),
+        p.1.val[k]'(by have h : p.1.val.length = 48 := p.1.property; omega) =
+          a.val[k]'(by have h : a.val.length = 16 := a.property; omega) ∧
+        p.1.val[16 + k]'(by have h : p.1.val.length = 48 := p.1.property; omega) =
+          b.val[k]'(by have h : b.val.length = 16 := b.property; omega) ∧
+        p.1.val[32 + k]'(by have h : p.1.val.length = 48 := p.1.property; omega) =
+          c.val[k]'(by have h : c.val.length = 16 := c.property; omega))
+    (measure := fun p => 16 - p.2.val)
+  · intro ⟨out, i⟩ ⟨hi, hinv⟩; dsimp only at hi hinv
+    unfold verified_path.pack_triple16_loop.body
+    by_cases hlt : i < shape.N
+    · simp only [hlt, ↓reduceIte]; have hiv : i.val < 16 := by have : i.val < shape.N.val := hlt; omega
+      step as ⟨x, hx⟩; step as ⟨o1, ho1⟩
+      step as ⟨y, hy⟩; step as ⟨i3, hi3⟩; step as ⟨o2, ho2⟩
+      step as ⟨z, hz⟩; step as ⟨i5, hi5⟩; step as ⟨o3, ho3⟩; step as ⟨i6, hi6⟩
+      refine ⟨⟨by omega, ?_⟩, by omega⟩
+      intro k hk
+      by_cases hki : k = i.val
+      · subst hki; refine ⟨?_, ?_, ?_⟩
+        · rw [ho3, array_set_get_ne _ _ _ _ _ (by omega), ho2, array_set_get_ne _ _ _ _ _ (by omega), ho1, array_set_get_self, hx]
+        · have hidx : 16 + i.val = i3.val := by omega
+          have hset := array_set_get_self o1 i3 y (by have h : (o1.set i3 y).val.length = 48 := (o1.set i3 y).property; omega)
+          rw [ho3, array_set_get_ne _ _ _ _ _ (by omega), ho2]; simp only [hidx]; rw [hset, hy]
+        · have hidx : 32 + i.val = i5.val := by omega
+          have hset := array_set_get_self o2 i5 z (by have h : (o2.set i5 z).val.length = 48 := (o2.set i5 z).property; omega)
+          rw [ho3]; simp only [hidx]; rw [hset, hz]
+      · refine ⟨?_, ?_, ?_⟩
+        · rw [ho3, array_set_get_ne _ _ _ _ _ (by omega), ho2, array_set_get_ne _ _ _ _ _ (by omega),
+              ho1, array_set_get_ne _ _ _ _ _ (by omega)]; exact (hinv k (by omega)).1
+        · rw [ho3, array_set_get_ne _ _ _ _ _ (by omega), ho2, array_set_get_ne _ _ _ _ _ (by omega),
+              ho1, array_set_get_ne _ _ _ _ _ (by omega)]; exact (hinv k (by omega)).2.1
+        · rw [ho3, array_set_get_ne _ _ _ _ _ (by omega), ho2, array_set_get_ne _ _ _ _ _ (by omega),
+              ho1, array_set_get_ne _ _ _ _ _ (by omega)]; exact (hinv k (by omega)).2.2
+    · simp only [hlt, ↓reduceIte]; apply wp_ok; dsimp only
+      have hi16 : i.val = 16 := by have : ¬ (i.val < shape.N.val) := hlt; omega
+      apply bytesToList_ext 48 rfl (by simp)
+      intro k hk
+      by_cases h32 : k < 32
+      · rw [List.getElem_append_left (by simp; omega)]
+        by_cases h16 : k < 16
+        · rw [List.getElem_append_left (by simp; omega), bytesToList_get, (hinv k (by omega)).1]
+        · rw [List.getElem_append_right (by simp; omega), bytesToList_get]; simp only [bytesToList_len16]
+          have h := (hinv (k - 16) (by omega)).2.1
+          have hadd : 16 + (k - 16) = k := by omega
+          simp only [hadd] at h; rw [h]
+      · rw [List.getElem_append_right (by simp; omega), bytesToList_get]
+        simp only [List.length_append, bytesToList_len16, show (16 + 16 : Nat) = 32 by decide]
+        have h := (hinv (k - 32) (by omega)).2.2
+        have hadd : 32 + (k - 32) = k := by omega
+        simp only [hadd] at h; rw [h]
+  · exact ⟨Nat.zero_le _, fun k hk => absurd hk (Nat.not_lt_zero k)⟩
+
+@[step]
+theorem rust_pack_quad16_spec (a b c d : Array Std.U8 16#usize) :
+    verified_path.pack_quad16 a b c d ⦃ out =>
+      bytesToList out = bytesToList a ++ bytesToList b ++ bytesToList c ++ bytesToList d ⦄ := by
+  unfold verified_path.pack_quad16 verified_path.pack_quad16_loop
+  have hmax := usize_max_ge
+  have hN : shape.N.val = 16 := by unfold shape.N; rfl
+  apply loop.spec_decr_nat
+    (inv := fun p => ∃ (hi : p.2.val ≤ 16),
+      ∀ k (hk : k < p.2.val),
+        p.1.val[k]'(by have h : p.1.val.length = 64 := p.1.property; omega) =
+          a.val[k]'(by have h : a.val.length = 16 := a.property; omega) ∧
+        p.1.val[16 + k]'(by have h : p.1.val.length = 64 := p.1.property; omega) =
+          b.val[k]'(by have h : b.val.length = 16 := b.property; omega) ∧
+        p.1.val[32 + k]'(by have h : p.1.val.length = 64 := p.1.property; omega) =
+          c.val[k]'(by have h : c.val.length = 16 := c.property; omega) ∧
+        p.1.val[48 + k]'(by have h : p.1.val.length = 64 := p.1.property; omega) =
+          d.val[k]'(by have h : d.val.length = 16 := d.property; omega))
+    (measure := fun p => 16 - p.2.val)
+  · intro ⟨out, i⟩ ⟨hi, hinv⟩; dsimp only at hi hinv
+    unfold verified_path.pack_quad16_loop.body
+    by_cases hlt : i < shape.N
+    · simp only [hlt, ↓reduceIte]; have hiv : i.val < 16 := by have : i.val < shape.N.val := hlt; omega
+      step as ⟨x, hx⟩; step as ⟨o1, ho1⟩
+      step as ⟨y, hy⟩; step as ⟨i3, hi3⟩; step as ⟨o2, ho2⟩
+      step as ⟨z, hz⟩; step as ⟨i5, hi5⟩; step as ⟨o3, ho3⟩
+      step as ⟨w, hw⟩; step as ⟨i7, hi7⟩; step as ⟨o4, ho4⟩; step as ⟨i8, hi8⟩
+      refine ⟨⟨by omega, ?_⟩, by omega⟩
+      intro k hk
+      by_cases hki : k = i.val
+      · subst hki; refine ⟨?_, ?_, ?_, ?_⟩
+        · rw [ho4, array_set_get_ne _ _ _ _ _ (by omega), ho3, array_set_get_ne _ _ _ _ _ (by omega),
+              ho2, array_set_get_ne _ _ _ _ _ (by omega), ho1, array_set_get_self, hx]
+        · have hidx : 16 + i.val = i3.val := by omega
+          have hset := array_set_get_self o1 i3 y (by have h : (o1.set i3 y).val.length = 64 := (o1.set i3 y).property; omega)
+          rw [ho4, array_set_get_ne _ _ _ _ _ (by omega), ho3, array_set_get_ne _ _ _ _ _ (by omega), ho2]
+          simp only [hidx]; rw [hset, hy]
+        · have hidx : 32 + i.val = i5.val := by omega
+          have hset := array_set_get_self o2 i5 z (by have h : (o2.set i5 z).val.length = 64 := (o2.set i5 z).property; omega)
+          rw [ho4, array_set_get_ne _ _ _ _ _ (by omega), ho3]; simp only [hidx]; rw [hset, hz]
+        · have hidx : 48 + i.val = i7.val := by omega
+          have hset := array_set_get_self o3 i7 w (by have h : (o3.set i7 w).val.length = 64 := (o3.set i7 w).property; omega)
+          rw [ho4]; simp only [hidx]; rw [hset, hw]
+      · refine ⟨?_, ?_, ?_, ?_⟩
+        · rw [ho4, array_set_get_ne _ _ _ _ _ (by omega), ho3, array_set_get_ne _ _ _ _ _ (by omega),
+              ho2, array_set_get_ne _ _ _ _ _ (by omega), ho1, array_set_get_ne _ _ _ _ _ (by omega)]
+          exact (hinv k (by omega)).1
+        · rw [ho4, array_set_get_ne _ _ _ _ _ (by omega), ho3, array_set_get_ne _ _ _ _ _ (by omega),
+              ho2, array_set_get_ne _ _ _ _ _ (by omega), ho1, array_set_get_ne _ _ _ _ _ (by omega)]
+          exact (hinv k (by omega)).2.1
+        · rw [ho4, array_set_get_ne _ _ _ _ _ (by omega), ho3, array_set_get_ne _ _ _ _ _ (by omega),
+              ho2, array_set_get_ne _ _ _ _ _ (by omega), ho1, array_set_get_ne _ _ _ _ _ (by omega)]
+          exact (hinv k (by omega)).2.2.1
+        · rw [ho4, array_set_get_ne _ _ _ _ _ (by omega), ho3, array_set_get_ne _ _ _ _ _ (by omega),
+              ho2, array_set_get_ne _ _ _ _ _ (by omega), ho1, array_set_get_ne _ _ _ _ _ (by omega)]
+          exact (hinv k (by omega)).2.2.2
+    · simp only [hlt, ↓reduceIte]; apply wp_ok; dsimp only
+      have hi16 : i.val = 16 := by have : ¬ (i.val < shape.N.val) := hlt; omega
+      apply bytesToList_ext 64 rfl (by simp)
+      intro k hk
+      by_cases h48 : k < 48
+      · rw [List.getElem_append_left (by simp; omega)]
+        by_cases h32 : k < 32
+        · rw [List.getElem_append_left (by simp; omega)]
+          by_cases h16 : k < 16
+          · rw [List.getElem_append_left (by simp; omega), bytesToList_get, (hinv k (by omega)).1]
+          · rw [List.getElem_append_right (by simp; omega), bytesToList_get]; simp only [bytesToList_len16]
+            have h := (hinv (k - 16) (by omega)).2.1
+            have hadd : 16 + (k - 16) = k := by omega
+            simp only [hadd] at h; rw [h]
+        · rw [List.getElem_append_right (by simp; omega), bytesToList_get]
+          simp only [List.length_append, bytesToList_len16, show (16 + 16 : Nat) = 32 by decide]
+          have h := (hinv (k - 32) (by omega)).2.2.1
+          have hadd : 32 + (k - 32) = k := by omega
+          simp only [hadd] at h; rw [h]
+      · rw [List.getElem_append_right (by simp; omega), bytesToList_get]
+        simp only [List.length_append, bytesToList_len16, show (16 + 16 + 16 : Nat) = 48 by decide]
+        have h := (hinv (k - 48) (by omega)).2.2.2
+        have hadd : 48 + (k - 48) = k := by omega
+        simp only [hadd] at h; rw [h]
+  · exact ⟨Nat.zero_le _, fun k hk => absurd hk (Nat.not_lt_zero k)⟩
+
+theorem rust_compute_vk_with_spec {T : Type _} (B : blincs_verify_kernels.VerifyBackend T)
+    (hB : VerifyBackendSound B) (p : Array Std.U8 32#usize)
+    (root : Array Std.U8 16#usize) (shape4 : Array Std.U8 4#usize) :
+    verified_path.compute_vk_with B p root shape4 ⦃ out =>
+      bytesToList out = BlincsSpec.vkCommit24 (bytesToList p) (bytesToList root) (bytesToList shape4) ⦄ := by
+  unfold verified_path.compute_vk_with
+  exact hB.vk_commit_24_spec p root shape4
+
+theorem rust_derive_x_with_spec {T : Type _} (B : blincs_verify_kernels.VerifyBackend T)
+    (hB : VerifyBackendSound B) (p d_msg r : Array Std.U8 32#usize) :
+    verified_path.derive_x_with B p d_msg r ⦃ out =>
+      bytesToList out = BlincsSpec.thash32 (bytesToList p) (bytesToList d_msg ++ bytesToList r) 64
+        (UInt64.ofNat (BlincsSpec.tKdf 1 0)) ⦄ := by
+  unfold verified_path.derive_x_with
+  step with rust_pack_pair32_spec d_msg r as ⟨blk, hblk⟩
+  step with rust_shape_T_H_MSG_X_spec as ⟨ctr, hctr⟩
+  step with hB.thash32_in64_spec p blk ctr as ⟨out, hout⟩
+  rw [hout, hblk, hctr]
+
+theorem rust_derive_k_msg_with_spec {T : Type _} (B : blincs_verify_kernels.VerifyBackend T)
+    (hB : VerifyBackendSound B) (p : Array Std.U8 32#usize) (vk : Array Std.U8 24#usize)
+    (r : Array Std.U8 32#usize) (sh : shape.Shape) (e_hi : Std.U32) :
+    verified_path.derive_k_msg_with B p vk r sh e_hi ⦃ out =>
+      bytesToList out = BlincsSpec.thash32 (bytesToList p)
+        ((bytesToList r).take 28 ++ (bytesToList vk).take 24 ++ bytesToList sh.raw ++
+          BlincsSpec.storeLE32 (UInt32.ofNat e_hi.val))
+        60 (UInt64.ofNat (BlincsSpec.tKdf 12 0)) ⦄ := by
+  unfold verified_path.derive_k_msg_with shape.Shape.to_bytes
+  have hmax := usize_max_ge
+  have hvkl : shape.VERIFYING_KEY_LEN.val = 24 := by unfold shape.VERIFYING_KEY_LEN; rfl
+  have hloop0 :
+      verified_path.derive_k_msg_with_loop0 r (Array.repeat 60#usize 0#u8) 0#usize ⦃ m1 =>
+        ∀ k (hk : k < 28),
+          m1.val[k]'(by have h : m1.val.length = 60 := m1.property; omega) =
+            r.val[k]'(by have h : r.val.length = 32 := r.property; omega) ⦄ := by
+    unfold verified_path.derive_k_msg_with_loop0
+    apply loop.spec_decr_nat
+      (inv := fun p => ∃ (hi : p.2.val ≤ 28),
+        ∀ k (hk : k < p.2.val),
+          p.1.val[k]'(by have h : p.1.val.length = 60 := p.1.property; omega) =
+            r.val[k]'(by have h : r.val.length = 32 := r.property; omega))
+      (measure := fun p => 28 - p.2.val)
+    · intro ⟨m, i⟩ ⟨hi, hinv⟩; dsimp only at hi hinv
+      unfold verified_path.derive_k_msg_with_loop0.body
+      by_cases hlt : i < 28#usize
+      · simp only [hlt, ↓reduceIte]; have hiv : i.val < 28 := hlt
+        step as ⟨b, hb⟩; step as ⟨m', hm'⟩; step as ⟨i1, hi1⟩
+        refine ⟨⟨by omega, ?_⟩, by omega⟩
+        intro k hk
+        by_cases hki : k = i.val
+        · subst hki; rw [hm', array_set_get_self, hb]
+        · rw [hm', array_set_get_ne _ _ _ _ _ (by omega)]; exact hinv k (by omega)
+      · simp only [hlt, ↓reduceIte]; apply wp_ok; dsimp only
+        have hi28 : i.val = 28 := by have : ¬ (i.val < 28) := hlt; omega
+        exact fun k hk => hinv k (by omega)
+    · exact ⟨Nat.zero_le _, fun k hk => absurd hk (Nat.not_lt_zero k)⟩
+  step with hloop0 as ⟨m1, hm1⟩
+  have hloop1 :
+      verified_path.derive_k_msg_with_loop1 vk m1 0#usize ⦃ m2 =>
+        (∀ k (hk : k < 28),
+          m2.val[k]'(by have h : m2.val.length = 60 := m2.property; omega) =
+            r.val[k]'(by have h : r.val.length = 32 := r.property; omega)) ∧
+        (∀ k (hk : k < 24),
+          m2.val[28 + k]'(by have h : m2.val.length = 60 := m2.property; omega) =
+            vk.val[k]'(by have h : vk.val.length = 24 := vk.property; omega)) ⦄ := by
+    unfold verified_path.derive_k_msg_with_loop1
+    apply loop.spec_decr_nat
+      (inv := fun p => ∃ (hj : p.2.val ≤ 24),
+        (∀ k (hk : k < 28),
+          p.1.val[k]'(by have h : p.1.val.length = 60 := p.1.property; omega) =
+            r.val[k]'(by have h : r.val.length = 32 := r.property; omega)) ∧
+        (∀ k (hk : k < p.2.val),
+          p.1.val[28 + k]'(by have h : p.1.val.length = 60 := p.1.property; omega) =
+            vk.val[k]'(by have h : vk.val.length = 24 := vk.property; omega)))
+      (measure := fun p => 24 - p.2.val)
+    · intro ⟨m, j⟩ ⟨hj, hr, hvk⟩; dsimp only at hj hr hvk
+      unfold verified_path.derive_k_msg_with_loop1.body
+      by_cases hlt : j < shape.VERIFYING_KEY_LEN
+      · simp only [hlt, ↓reduceIte]; have hjv : j.val < 24 := by have : j.val < shape.VERIFYING_KEY_LEN.val := hlt; omega
+        step as ⟨b, hb⟩; step as ⟨idx, hidx⟩; step as ⟨m', hm'⟩; step as ⟨j1, hj1⟩
+        refine ⟨⟨by omega, ?_, ?_⟩, by omega⟩
+        · intro k hk; rw [hm', array_set_get_ne _ _ _ _ _ (by omega)]; exact hr k hk
+        · intro k hk
+          by_cases hkj : k = j.val
+          · subst hkj
+            have heq : 28 + j.val = idx.val := by omega
+            have hset := array_set_get_self m idx b (by have h : (m.set idx b).val.length = 60 := (m.set idx b).property; omega)
+            rw [hm']; simp only [heq]; rw [hset, hb]
+          · rw [hm', array_set_get_ne _ _ _ _ _ (by omega)]; exact hvk k (by omega)
+      · simp only [hlt, ↓reduceIte]; apply wp_ok; dsimp only
+        have hj24 : j.val = 24 := by have : ¬ (j.val < shape.VERIFYING_KEY_LEN.val) := hlt; omega
+        exact ⟨hr, fun k hk => hvk k (by omega)⟩
+    · exact ⟨Nat.zero_le _, hm1, fun k hk => absurd hk (Nat.not_lt_zero k)⟩
+  step with hloop1 as ⟨m2, hm2_r, hm2_vk⟩
+  step as ⟨s0, hs0⟩; step as ⟨m3, hm3⟩
+  step as ⟨s1, hs1⟩; step as ⟨m4, hm4⟩
+  step as ⟨s2, hs2⟩; step as ⟨m5, hm5⟩
+  step as ⟨s3, hs3⟩; step as ⟨m6, hm6⟩
+  step as ⟨eb, heb⟩
+  step as ⟨e0, he0⟩; step as ⟨m7, hm7⟩
+  step as ⟨e1, he1⟩; step as ⟨m8, hm8⟩
+  step as ⟨e2, he2⟩; step as ⟨m9, hm9⟩
+  step as ⟨e3, he3⟩; step as ⟨m10, hm10⟩
+  step with rust_shape_T_K_MSG_spec as ⟨ctr, hctr⟩
+  step with hB.thash32_in60_spec p m10 ctr as ⟨out, hout⟩
+  have heb_spec : bytesToList eb = BlincsSpec.storeLE32 (UInt32.ofNat e_hi.val) := by
+    have hlt32 : e_hi.val < 2 ^ 32 := e_hi.hBounds
+    have hle := u32_to_le_bytes_bridge e_hi
+    have heu : u32ToUInt32 e_hi = UInt32.ofNat e_hi.val := by
+      apply UInt32.eq_of_toBitVec_eq; apply BitVec.eq_of_toNat_eq
+      change e_hi.val = e_hi.val % 2 ^ 32; exact (Nat.mod_eq_of_lt hlt32).symm
+    have hbe : bytesToList eb = bytesToList (core.num.U32.to_le_bytes e_hi) := by
+      unfold bytesToList; rw [heb]; simp [core.num.U32.to_le_bytes]
+    rw [hbe, hle, heu]
+  have hm10_eq : bytesToList m10 =
+      (bytesToList r).take 28 ++ (bytesToList vk).take 24 ++ bytesToList sh.raw ++
+        BlincsSpec.storeLE32 (UInt32.ofNat e_hi.val) := by
+    rw [List.take_of_length_le (by simp : (bytesToList vk).length ≤ 24), ← heb_spec]
+    apply bytesToList_ext 60 rfl (by simp)
+    intro k hk
+    by_cases h56 : k < 56
+    · rw [List.getElem_append_left (by simp; omega)]
+      by_cases h52 : k < 52
+      · rw [List.getElem_append_left (by simp; omega)]
+        have hpres : m10.val[k]'(by have h : m10.val.length = 60 := m10.property; omega) =
+            m2.val[k]'(by have h : m2.val.length = 60 := m2.property; omega) := by
+          rw [hm10, array_set_get_ne _ _ _ _ _ (by change 59 ≠ k; omega),
+              hm9, array_set_get_ne _ _ _ _ _ (by change 58 ≠ k; omega),
+              hm8, array_set_get_ne _ _ _ _ _ (by change 57 ≠ k; omega),
+              hm7, array_set_get_ne _ _ _ _ _ (by change 56 ≠ k; omega),
+              hm6, array_set_get_ne _ _ _ _ _ (by change 55 ≠ k; omega),
+              hm5, array_set_get_ne _ _ _ _ _ (by change 54 ≠ k; omega),
+              hm4, array_set_get_ne _ _ _ _ _ (by change 53 ≠ k; omega),
+              hm3, array_set_get_ne _ _ _ _ _ (by change 52 ≠ k; omega)]
+        by_cases h28 : k < 28
+        · rw [List.getElem_append_left (by simp; omega), List.getElem_take, bytesToList_get, hpres, hm2_r k h28]
+        · rw [List.getElem_append_right (by simp; omega), bytesToList_get]
+          simp only [List.length_take, bytesToList_len32, show min 28 32 = 28 by decide]
+          have h := hm2_vk (k - 28) (by omega)
+          have hadd : 28 + (k - 28) = k := by omega
+          simp only [hadd] at h; rw [hpres, h]
+      · rw [List.getElem_append_right (by simp; omega), bytesToList_get]
+        simp only [List.length_append, List.length_take, bytesToList_len32, bytesToList_len24,
+          show min 28 32 + 24 = 52 by decide]
+        rcases (show k = 52 ∨ k = 53 ∨ k = 54 ∨ k = 55 by omega) with rfl|rfl|rfl|rfl
+        · rw [hm10, array_set_get_ne _ _ _ _ _ (by decide), hm9, array_set_get_ne _ _ _ _ _ (by decide),
+              hm8, array_set_get_ne _ _ _ _ _ (by decide), hm7, array_set_get_ne _ _ _ _ _ (by decide),
+              hm6, array_set_get_ne _ _ _ _ _ (by decide), hm5, array_set_get_ne _ _ _ _ _ (by decide),
+              hm4, array_set_get_ne _ _ _ _ _ (by decide), hm3]
+          have hset := array_set_get_self m2 52#usize s0 (by have h : (m2.set 52#usize s0).val.length = 60 := (m2.set 52#usize s0).property; change 52 < _; omega)
+          change u8ToUInt8 ((m2.set 52#usize s0).val[(52#usize).val]'_) = _; rw [hset, hs0]
+        · rw [hm10, array_set_get_ne _ _ _ _ _ (by decide), hm9, array_set_get_ne _ _ _ _ _ (by decide),
+              hm8, array_set_get_ne _ _ _ _ _ (by decide), hm7, array_set_get_ne _ _ _ _ _ (by decide),
+              hm6, array_set_get_ne _ _ _ _ _ (by decide), hm5, array_set_get_ne _ _ _ _ _ (by decide), hm4]
+          have hset := array_set_get_self m3 53#usize s1 (by have h : (m3.set 53#usize s1).val.length = 60 := (m3.set 53#usize s1).property; change 53 < _; omega)
+          change u8ToUInt8 ((m3.set 53#usize s1).val[(53#usize).val]'_) = _; rw [hset, hs1]
+        · rw [hm10, array_set_get_ne _ _ _ _ _ (by decide), hm9, array_set_get_ne _ _ _ _ _ (by decide),
+              hm8, array_set_get_ne _ _ _ _ _ (by decide), hm7, array_set_get_ne _ _ _ _ _ (by decide),
+              hm6, array_set_get_ne _ _ _ _ _ (by decide), hm5]
+          have hset := array_set_get_self m4 54#usize s2 (by have h : (m4.set 54#usize s2).val.length = 60 := (m4.set 54#usize s2).property; change 54 < _; omega)
+          change u8ToUInt8 ((m4.set 54#usize s2).val[(54#usize).val]'_) = _; rw [hset, hs2]
+        · rw [hm10, array_set_get_ne _ _ _ _ _ (by decide), hm9, array_set_get_ne _ _ _ _ _ (by decide),
+              hm8, array_set_get_ne _ _ _ _ _ (by decide), hm7, array_set_get_ne _ _ _ _ _ (by decide), hm6]
+          have hset := array_set_get_self m5 55#usize s3 (by have h : (m5.set 55#usize s3).val.length = 60 := (m5.set 55#usize s3).property; change 55 < _; omega)
+          change u8ToUInt8 ((m5.set 55#usize s3).val[(55#usize).val]'_) = _; rw [hset, hs3]
+    · rw [List.getElem_append_right (by simp; omega), bytesToList_get]
+      simp only [List.length_append, List.length_take, bytesToList_len32, bytesToList_len24, bytesToList_len4,
+        show min 28 32 + 24 + 4 = 56 by decide]
+      rcases (show k = 56 ∨ k = 57 ∨ k = 58 ∨ k = 59 by omega) with rfl|rfl|rfl|rfl
+      · rw [hm10, array_set_get_ne _ _ _ _ _ (by decide), hm9, array_set_get_ne _ _ _ _ _ (by decide),
+            hm8, array_set_get_ne _ _ _ _ _ (by decide), hm7]
+        have hset := array_set_get_self m6 56#usize e0 (by have h : (m6.set 56#usize e0).val.length = 60 := (m6.set 56#usize e0).property; change 56 < _; omega)
+        change u8ToUInt8 ((m6.set 56#usize e0).val[(56#usize).val]'_) = _; rw [hset, he0]
+      · rw [hm10, array_set_get_ne _ _ _ _ _ (by decide), hm9, array_set_get_ne _ _ _ _ _ (by decide), hm8]
+        have hset := array_set_get_self m7 57#usize e1 (by have h : (m7.set 57#usize e1).val.length = 60 := (m7.set 57#usize e1).property; change 57 < _; omega)
+        change u8ToUInt8 ((m7.set 57#usize e1).val[(57#usize).val]'_) = _; rw [hset, he1]
+      · rw [hm10, array_set_get_ne _ _ _ _ _ (by decide), hm9]
+        have hset := array_set_get_self m8 58#usize e2 (by have h : (m8.set 58#usize e2).val.length = 60 := (m8.set 58#usize e2).property; change 58 < _; omega)
+        change u8ToUInt8 ((m8.set 58#usize e2).val[(58#usize).val]'_) = _; rw [hset, he2]
+      · rw [hm10]
+        have hset := array_set_get_self m9 59#usize e3 (by have h : (m9.set 59#usize e3).val.length = 60 := (m9.set 59#usize e3).property; change 59 < _; omega)
+        change u8ToUInt8 ((m9.set 59#usize e3).val[(59#usize).val]'_) = _; rw [hset, he3]
+  rw [hout, hm10_eq, hctr]
+
+-- ========================================================================== --
+-- 2. Parametric FORS + Fold11 + QuadFold64 + HT Path Verification            --
+-- ========================================================================== --
+
+private theorem u64_or_low_eq (base low : Std.U64) (s : Nat)
+    (hdiv : base.val % 2 ^ s = 0) (hlow : low.val < 2 ^ s) :
+    (base ||| low).val = base.val + low.val := by
+  have h1 : (base ||| low).val = base.val ||| low.val := by
+    change (base.bv ||| low.bv).toNat = base.bv.toNat ||| low.bv.toNat
+    exact BitVec.toNat_or _ _
+  rw [h1]
+  have hq : base.val = (base.val / 2 ^ s) * 2 ^ s := by
+    have hdm := Nat.div_add_mod base.val (2 ^ s); rw [hdiv, Nat.add_zero, Nat.mul_comm] at hdm; exact hdm.symm
+  conv_lhs => rw [hq]
+  rw [nat_or_add_shift (base.val / 2 ^ s) low.val s hlow, ← hq]
+
+private theorem u16_or_low_eq (a b : Std.U16) (s : Nat)
+    (hdiv : a.val % 2 ^ s = 0) (hlow : b.val < 2 ^ s) :
+    (a ||| b).val = a.val + b.val := by
+  have h1 : (a ||| b).val = a.val ||| b.val := by
+    change (a.bv ||| b.bv).toNat = a.bv.toNat ||| b.bv.toNat
+    exact BitVec.toNat_or _ _
+  rw [h1]
+  have hq : a.val = (a.val / 2 ^ s) * 2 ^ s := by
+    have hdm := Nat.div_add_mod a.val (2 ^ s); rw [hdiv, Nat.add_zero, Nat.mul_comm] at hdm; exact hdm.symm
+  conv_lhs => rw [hq]
+  rw [nat_or_add_shift (a.val / 2 ^ s) b.val s hlow, ← hq]
+
+private theorem u64_and1_val (x : Std.U64) : (x &&& 1#u64).val = x.val % 2 := by
+  change (x.bv &&& 1#64).toNat = x.bv.toNat % 2
+  rw [BitVec.toNat_and]; exact Nat.and_one_is_mod x.bv.toNat
+
+private theorem u16_and1_val (x : Std.U16) : (x &&& 1#u16).val = x.val % 2 := by
+  change (x.bv &&& 1#16).toNat = x.bv.toNat % 2
+  rw [BitVec.toNat_and]; exact Nat.and_one_is_mod x.bv.toNat
+
+theorem rust_fold11_with_spec {T : Type _} (B : blincs_verify_kernels.VerifyBackend T)
+    (hB : VerifyBackendSound B) (p : Array Std.U8 32#usize) (j : Std.U64)
+    (hj : j.val < 2 ^ 46) (roots : Array (Array Std.U8 16#usize) 11#usize) :
+    verified_path.fold11_with B p j roots ⦃ out =>
+      bytesToList out = BlincsSpec.fold11Spec (bytesToList p) j.val
+        (fun i => if h : i < 11 then bytesToList (roots.val[i]'(by have hr : roots.val.length = 11 := roots.property; omega)) else []) ⦄ := by
+  unfold verified_path.fold11_with BlincsSpec.fold11Spec
+  step as ⟨a0, ha0⟩; step as ⟨a1, ha1⟩; step as ⟨a2, ha2⟩; step as ⟨a3, ha3⟩
+  step with rust_pack_quad16_spec a0 a1 a2 a3 as ⟨b0, hb0⟩
+  step as ⟨a4, ha4⟩; step as ⟨a5, ha5⟩; step as ⟨a6, ha6⟩; step as ⟨a7, ha7⟩
+  step with rust_pack_quad16_spec a4 a5 a6 a7 as ⟨b1, hb1⟩
+  step with rust_shape_t_fors_fold_spec j 0#u8 hj (by decide) as ⟨c0, hc0⟩
+  step with hB.thash16_in64_spec p b0 c0 as ⟨g0, hg0⟩
+  step with rust_shape_t_fors_fold_spec j 1#u8 hj (by decide) as ⟨c1, hc1⟩
+  step with hB.thash16_in64_spec p b1 c1 as ⟨g1, hg1⟩
+  step as ⟨a8, ha8⟩; step as ⟨a9, ha9⟩; step as ⟨a10, ha10⟩
+  step with rust_pack_triple16_spec a8 a9 a10 as ⟨b2, hb2⟩
+  step with rust_shape_t_fors_fold_spec j 2#u8 hj (by decide) as ⟨c2, hc2⟩
+  step with hB.thash16_in48_spec p b2 c2 as ⟨g2, hg2⟩
+  step with rust_pack_triple16_spec g0 g1 g2 as ⟨top, htop⟩
+  step with rust_shape_t_fors_fold_spec j 3#u8 hj (by decide) as ⟨c3, hc3⟩
+  step with hB.thash16_in48_spec p top c3 as ⟨out, hout⟩
+  rw [hout, htop, hg0, hg1, hg2, hb0, hb1, hb2, hc0, hc1, hc2, hc3,
+      ha0, ha1, ha2, ha3, ha4, ha5, ha6, ha7, ha8, ha9, ha10]
+  simp only [show (0 : Nat) < 11 by decide, show (1 : Nat) < 11 by decide, show (2 : Nat) < 11 by decide,
+    show (3 : Nat) < 11 by decide, show (4 : Nat) < 11 by decide, show (5 : Nat) < 11 by decide,
+    show (6 : Nat) < 11 by decide, show (7 : Nat) < 11 by decide, show (8 : Nat) < 11 by decide,
+    show (9 : Nat) < 11 by decide, show (10 : Nat) < 11 by decide, ↓reduceDIte]
+
+private theorem tWotsFold_0_mod9 (l pos : Nat) : BlincsSpec.tWotsFold l pos 0 % 2 ^ 9 = 0 := by
+  unfold BlincsSpec.tWotsFold BlincsSpec.hi6
+  have h : pos / 2 ^ 40 * 2 ^ 58 + 2 ^ 54 + 2 * 2 ^ 51 + l * 2 ^ 49 + BlincsSpec.lo40 pos * 2 ^ 9 + 0 =
+      (pos / 2 ^ 40 * 2 ^ 49 + 2 ^ 45 + 2 * 2 ^ 42 + l * 2 ^ 40 + BlincsSpec.lo40 pos) * 2 ^ 9 := by
+    rw [Nat.add_zero, Nat.add_mul, Nat.add_mul, Nat.add_mul, Nat.add_mul,
+        Nat.mul_assoc, Nat.mul_assoc, Nat.mul_assoc, ← Nat.pow_add, ← Nat.pow_add, ← Nat.pow_add, ← Nat.pow_add,
+        show (49 + 9 : Nat) = 58 by decide, show (45 + 9 : Nat) = 54 by decide,
+        show (42 + 9 : Nat) = 51 by decide, show (40 + 9 : Nat) = 49 by decide]
+  exact (congrArg (· % 2 ^ 9) h).trans (Nat.mul_mod_left _ _)
+
+private theorem tFors_0_0_mod16 (role j : Nat) : BlincsSpec.tFors role j 0 0 % 2 ^ 16 = 0 := by
+  have h : BlincsSpec.tFors role j 0 0 = (j / 2 ^ 40 * 2 ^ 42 + role * 2 ^ 40 + BlincsSpec.lo40 j) * 2 ^ 16 := by
+    unfold BlincsSpec.tFors BlincsSpec.hi6
+    rw [Nat.zero_mul, Nat.add_zero, Nat.add_mul, Nat.add_mul,
+        Nat.mul_assoc, Nat.mul_assoc, ← Nat.pow_add, ← Nat.pow_add,
+        show (42 + 16 : Nat) = 58 by decide, show (40 + 16 : Nat) = 56 by decide]
+  rw [h]; exact Nat.mul_mod_left _ _
+
+theorem rust_quadfold64_with_spec {T : Type _} (B : blincs_verify_kernels.VerifyBackend T)
+    (hB : VerifyBackendSound B) (p : Array Std.U8 32#usize)
+    (layer : Std.U8) (pos : Std.U64) (hlay : layer.val < 4) (hpos : pos.val < 2 ^ 46)
+    (ends : Array (Array Std.U8 16#usize) 64#usize) :
+    verified_path.quadfold64_with B p layer pos ends ⦃ out =>
+      bytesToList out = BlincsSpec.quadFold64Spec (bytesToList p) layer.val pos.val
+        (fun i => if h : i < 64 then bytesToList (ends.val[i]'(by have he : ends.val.length = 64 := ends.property; omega)) else []) ⦄ := by
+  unfold verified_path.quadfold64_with BlincsSpec.quadFold64Spec
+  have hmax := usize_max_ge
+  step with rust_shape_t_wots_fold_spec layer pos 0#u8 hlay hpos (by decide) as ⟨base, hbase_u64, hbase_val⟩
+  have hbase_mod : base.val % 2 ^ 9 = 0 := by rw [hbase_val]; exact tWotsFold_0_mod9 layer.val pos.val
+  have hfold_or : ∀ (st : Std.U64) (hst : st.val < 21),
+      u64ToUInt64 (base ||| st) = UInt64.ofNat (BlincsSpec.tWotsFold layer.val pos.val st.val) := by
+    intro st hst
+    have hsum : BlincsSpec.tWotsFold layer.val pos.val 0 + st.val = BlincsSpec.tWotsFold layer.val pos.val st.val := by
+      unfold BlincsSpec.tWotsFold; simp only [Nat.add_zero]
+    apply u64_ofNat_eq
+    rw [u64_or_low_eq base st 9 hbase_mod (by omega), hbase_val, hsum]
+  have hloop0 :
+      verified_path.quadfold64_with_loop0 base (Array.repeat 11#usize 0#u64) 0#usize ⦃ ctr11 =>
+        ∀ q (hq : q < 11),
+          u64ToUInt64 (ctr11.val[q]'(by have h : ctr11.val.length = 11 := ctr11.property; omega)) =
+            UInt64.ofNat (BlincsSpec.tWotsFold layer.val pos.val q) ⦄ := by
+    unfold verified_path.quadfold64_with_loop0
+    apply loop.spec_decr_nat
+      (inv := fun s => ∃ (hq : s.2.val ≤ 11),
+        ∀ k (hk : k < s.2.val),
+          u64ToUInt64 (s.1.val[k]'(by have h : s.1.val.length = 11 := s.1.property; omega)) =
+            UInt64.ofNat (BlincsSpec.tWotsFold layer.val pos.val k))
+      (measure := fun s => 11 - s.2.val)
+    · intro ⟨ct, q⟩ ⟨hq, hinv⟩; dsimp only at hq hinv
+      unfold verified_path.quadfold64_with_loop0.body
+      by_cases hlt : q < 11#usize
+      · simp only [hlt, ↓reduceIte]; have hqv : q.val < 11 := hlt
+        step as ⟨qu64, hqu64⟩; step as ⟨v, hv, _⟩; step as ⟨ct1, hct1⟩; step as ⟨q1, hq1⟩
+        have hqu_val : qu64.val = q.val := by
+          rw [hqu64]; change (BitVec.setWidth 64 q.bv).toNat = q.val
+          rw [BitVec.toNat_setWidth]; exact Nat.mod_eq_of_lt (by change q.val < 2 ^ 64; omega)
+        refine ⟨⟨by omega, ?_⟩, by omega⟩
+        intro k hk
+        by_cases hkq : k = q.val
+        · subst hkq; rw [hct1, array_set_get_self]
+          have hveq : v = (base ||| qu64) := UScalar.eq_of_val_eq hv
+          rw [hveq, hfold_or qu64 (by omega), hqu_val]
+        · rw [hct1, array_set_get_ne _ _ _ _ _ (by omega)]; exact hinv k (by omega)
+      · simp only [hlt, ↓reduceIte]; apply wp_ok; dsimp only
+        have hq11 : q.val = 11 := by have : ¬ (q.val < 11) := hlt; omega
+        exact fun k hk => hinv k (by omega)
+    · exact ⟨Nat.zero_le _, fun k hk => absurd hk (Nat.not_lt_zero k)⟩
+  step with hloop0 as ⟨ctr11, hctr11⟩
+  step with hB.thash16_quad64_x11_spec p ends ctr11 as ⟨out11, hout11⟩
+  step as ⟨i0, hi0, _⟩; step as ⟨i1, hi1, _⟩; step as ⟨i2, hi2, _⟩; step as ⟨i3, hi3, _⟩; step as ⟨i4, hi4, _⟩
+  step with hB.thash16_quad64_x5_spec p ends (Array.make 5#usize [i0, i1, i2, i3, i4]) as ⟨out5, hout5⟩
+  have hloop1 :
+      verified_path.quadfold64_with_loop1 out11 (Array.repeat 16#usize (Array.repeat 16#usize 0#u8)) 0#usize ⦃ m1 =>
+        ∀ k (hk : k < 11),
+          m1.val[k]'(by have h : m1.val.length = 16 := m1.property; omega) =
+            out11.val[k]'(by have h : out11.val.length = 11 := out11.property; omega) ⦄ := by
+    unfold verified_path.quadfold64_with_loop1
+    apply loop.spec_decr_nat
+      (inv := fun s => ∃ (hk : s.2.val ≤ 11),
+        ∀ j (hj : j < s.2.val),
+          s.1.val[j]'(by have h : s.1.val.length = 16 := s.1.property; omega) =
+            out11.val[j]'(by have h : out11.val.length = 11 := out11.property; omega))
+      (measure := fun s => 11 - s.2.val)
+    · intro ⟨m, k⟩ ⟨hk, hinv⟩; dsimp only at hk hinv
+      unfold verified_path.quadfold64_with_loop1.body
+      by_cases hlt : k < 11#usize
+      · simp only [hlt, ↓reduceIte]; have hkv : k.val < 11 := hlt
+        step as ⟨a, ha⟩; step as ⟨m', hm'⟩; step as ⟨k1, hk1⟩
+        refine ⟨⟨by omega, ?_⟩, by omega⟩
+        intro j hj
+        by_cases hjk : j = k.val
+        · subst hjk; rw [hm', array_set_get_self, ha]
+        · rw [hm', array_set_get_ne _ _ _ _ _ (by omega)]; exact hinv j (by omega)
+      · simp only [hlt, ↓reduceIte]; apply wp_ok; dsimp only
+        have hk11 : k.val = 11 := by have : ¬ (k.val < 11) := hlt; omega
+        exact fun j hj => hinv j (by omega)
+    · exact ⟨Nat.zero_le _, fun j hj => absurd hj (Nat.not_lt_zero j)⟩
+  step with hloop1 as ⟨m1, hm1⟩
+  have hloop2 :
+      verified_path.quadfold64_with_loop2 out5 m1 0#usize ⦃ m2 =>
+        ∀ q (hq : q < 16),
+          bytesToList (m2.val[q]'(by have h : m2.val.length = 16 := m2.property; omega)) =
+            BlincsSpec.thash16 (bytesToList p)
+              (bytesToList (ends.val[4 * q]'(by have h : ends.val.length = 64 := ends.property; omega)) ++
+               bytesToList (ends.val[4 * q + 1]'(by have h : ends.val.length = 64 := ends.property; omega)) ++
+               bytesToList (ends.val[4 * q + 2]'(by have h : ends.val.length = 64 := ends.property; omega)) ++
+               bytesToList (ends.val[4 * q + 3]'(by have h : ends.val.length = 64 := ends.property; omega)))
+              64 (UInt64.ofNat (BlincsSpec.tWotsFold layer.val pos.val q)) ⦄ := by
+    unfold verified_path.quadfold64_with_loop2
+    apply loop.spec_decr_nat
+      (inv := fun s => ∃ (hr : s.2.val ≤ 5),
+        (∀ j (hj : j < 11), s.1.val[j]'(by have h : s.1.val.length = 16 := s.1.property; omega) =
+          out11.val[j]'(by have h : out11.val.length = 11 := out11.property; omega)) ∧
+        (∀ j (hj : j < s.2.val), s.1.val[11 + j]'(by have h : s.1.val.length = 16 := s.1.property; omega) =
+          out5.val[j]'(by have h : out5.val.length = 5 := out5.property; omega)))
+      (measure := fun s => 5 - s.2.val)
+    · intro ⟨m, r⟩ ⟨hr, hlo, hhi⟩; dsimp only at hr hlo hhi
+      unfold verified_path.quadfold64_with_loop2.body
+      by_cases hlt : r < 5#usize
+      · simp only [hlt, ↓reduceIte]; have hrv : r.val < 5 := hlt
+        step as ⟨a, ha⟩; step as ⟨idx, hidx⟩; step as ⟨m', hm'⟩; step as ⟨r1, hr1⟩
+        refine ⟨⟨by omega, ?_, ?_⟩, by omega⟩
+        · intro j hj; rw [hm', array_set_get_ne _ _ _ _ _ (by omega)]; exact hlo j hj
+        · intro j hj
+          by_cases hjr : j = r.val
+          · subst hjr
+            have heq : 11 + r.val = idx.val := by omega
+            have hset := array_set_get_self m idx a (by have h : (m.set idx a).val.length = 16 := (m.set idx a).property; omega)
+            rw [hm']; simp only [heq]; rw [hset, ha]
+          · rw [hm', array_set_get_ne _ _ _ _ _ (by omega)]; exact hhi j (by omega)
+      · simp only [hlt, ↓reduceIte]; apply wp_ok; dsimp only
+        have hr5 : r.val = 5 := by have : ¬ (r.val < 5) := hlt; omega
+        intro q hq
+        by_cases hq11 : q < 11
+        · rw [hlo q hq11, hout11 q hq11, hctr11 q hq11]
+        · have h1 := hhi (q - 11) (by omega)
+          have hadd : 11 + (q - 11) = q := by omega
+          simp only [hadd] at h1
+          have hidx_eq : ∀ {a b : Nat} (h : a = b) (ha : a < ends.val.length) (hb : b < ends.val.length),
+              ends.val[a]'ha = ends.val[b]'hb := fun h _ _ => by subst h; rfl
+          rw [h1, hout5 (q - 11) (by omega),
+              hidx_eq (show 4 * (11 + (q - 11)) = 4 * q by omega) _ (by have h : ends.val.length = 64 := ends.property; omega),
+              hidx_eq (show 4 * (11 + (q - 11)) + 1 = 4 * q + 1 by omega) _ (by have h : ends.val.length = 64 := ends.property; omega),
+              hidx_eq (show 4 * (11 + (q - 11)) + 2 = 4 * q + 2 by omega) _ (by have h : ends.val.length = 64 := ends.property; omega),
+              hidx_eq (show 4 * (11 + (q - 11)) + 3 = 4 * q + 3 by omega) _ (by have h : ends.val.length = 64 := ends.property; omega)]
+          congr 1
+          rcases (show q = 11 ∨ q = 12 ∨ q = 13 ∨ q = 14 ∨ q = 15 by omega) with rfl|rfl|rfl|rfl|rfl
+          · change u64ToUInt64 i0 = _; rw [UScalar.eq_of_val_eq hi0]; exact hfold_or 11#u64 (by decide)
+          · change u64ToUInt64 i1 = _; rw [UScalar.eq_of_val_eq hi1]; exact hfold_or 12#u64 (by decide)
+          · change u64ToUInt64 i2 = _; rw [UScalar.eq_of_val_eq hi2]; exact hfold_or 13#u64 (by decide)
+          · change u64ToUInt64 i3 = _; rw [UScalar.eq_of_val_eq hi3]; exact hfold_or 14#u64 (by decide)
+          · change u64ToUInt64 i4 = _; rw [UScalar.eq_of_val_eq hi4]; exact hfold_or 15#u64 (by decide)
+    · exact ⟨Nat.zero_le _, hm1, fun j hj => absurd hj (Nat.not_lt_zero j)⟩
+  step with hloop2 as ⟨m2, hm2⟩
+  step as ⟨i5, hi5, _⟩; step as ⟨i6, hi6, _⟩; step as ⟨i7, hi7, _⟩; step as ⟨i8, hi8, _⟩
+  step with hB.thash16_quad16_x4_spec p m2 (Array.make 4#usize [i5, i6, i7, i8]) as ⟨mid4, hmid4⟩
+  step as ⟨a1, ha1⟩; step as ⟨a2, ha2⟩; step as ⟨a3, ha3⟩; step as ⟨a4, ha4⟩
+  step with rust_pack_quad16_spec a1 a2 a3 a4 as ⟨root_blk, hroot_blk⟩
+  step as ⟨i9, hi9, _⟩
+  step with hB.thash16_in64_spec p root_blk i9 as ⟨out, hout⟩
+  have hmid_spec : ∀ r (hr : r < 4),
+      bytesToList (mid4.val[r]'(by have h : mid4.val.length = 4 := mid4.property; omega)) =
+        BlincsSpec.thash16 (bytesToList p)
+          (bytesToList (m2.val[4 * r]'(by have h : m2.val.length = 16 := m2.property; omega)) ++
+           bytesToList (m2.val[4 * r + 1]'(by have h : m2.val.length = 16 := m2.property; omega)) ++
+           bytesToList (m2.val[4 * r + 2]'(by have h : m2.val.length = 16 := m2.property; omega)) ++
+           bytesToList (m2.val[4 * r + 3]'(by have h : m2.val.length = 16 := m2.property; omega)))
+          64 (UInt64.ofNat (BlincsSpec.tWotsFold layer.val pos.val (16 + r))) := by
+    intro r hr; rw [hmid4 r hr]; congr 1
+    rcases (show r = 0 ∨ r = 1 ∨ r = 2 ∨ r = 3 by omega) with rfl|rfl|rfl|rfl
+    · change u64ToUInt64 i5 = _; rw [UScalar.eq_of_val_eq hi5]; exact hfold_or 16#u64 (by decide)
+    · change u64ToUInt64 i6 = _; rw [UScalar.eq_of_val_eq hi6]; exact hfold_or 17#u64 (by decide)
+    · change u64ToUInt64 i7 = _; rw [UScalar.eq_of_val_eq hi7]; exact hfold_or 18#u64 (by decide)
+    · change u64ToUInt64 i8 = _; rw [UScalar.eq_of_val_eq hi8]; exact hfold_or 19#u64 (by decide)
+  rw [hout, hroot_blk, ha1, ha2, ha3, ha4, hmid_spec 0 (by decide), hmid_spec 1 (by decide),
+      hmid_spec 2 (by decide), hmid_spec 3 (by decide)]
+  rw [UScalar.eq_of_val_eq hi9, hfold_or 20#u64 (by decide)]
+  have hm2' : ∀ q (hq : q < 16),
+      bytesToList (m2.val[q]'(by have h : m2.val.length = 16 := m2.property; omega)) =
+        BlincsSpec.thash16 (bytesToList p)
+          ((if h : 4 * q < 64 then bytesToList (ends.val[4 * q]'(by have he : ends.val.length = 64 := ends.property; omega)) else []) ++
+           (if h : 4 * q + 1 < 64 then bytesToList (ends.val[4 * q + 1]'(by have he : ends.val.length = 64 := ends.property; omega)) else []) ++
+           (if h : 4 * q + 2 < 64 then bytesToList (ends.val[4 * q + 2]'(by have he : ends.val.length = 64 := ends.property; omega)) else []) ++
+           (if h : 4 * q + 3 < 64 then bytesToList (ends.val[4 * q + 3]'(by have he : ends.val.length = 64 := ends.property; omega)) else []))
+          64 (UInt64.ofNat (BlincsSpec.tWotsFold layer.val pos.val q)) := by
+    intro q hq; rw [hm2 q hq]
+    simp only [show 4 * q < 64 by omega, show 4 * q + 1 < 64 by omega,
+      show 4 * q + 2 < 64 by omega, show 4 * q + 3 < 64 by omega, ↓reduceDIte]
+  rw [hm2' 0 (by decide), hm2' 1 (by decide), hm2' 2 (by decide), hm2' 3 (by decide),
+      hm2' 4 (by decide), hm2' 5 (by decide), hm2' 6 (by decide), hm2' 7 (by decide),
+      hm2' 8 (by decide), hm2' 9 (by decide), hm2' 10 (by decide), hm2' 11 (by decide),
+      hm2' 12 (by decide), hm2' 13 (by decide), hm2' 14 (by decide), hm2' 15 (by decide)]; rfl
+
+theorem rust_walk_ht_path_with_spec {T : Type _} (B : blincs_verify_kernels.VerifyBackend T)
+    (hB : VerifyBackendSound B) (p : Array Std.U8 32#usize) (leaf : Array Std.U8 16#usize)
+    (sig : Slice Std.U8) (auth_off : Std.Usize) (layer : Std.U8) (tree : Std.U64)
+    (hl : Std.U8) (leaf_idx : Std.U64)
+    (hlay : layer.val < 4) (hhl1 : 1 ≤ hl.val) (hhl40 : hl.val ≤ 40)
+    (htree_bd : (tree.val + 1) * 2 ^ hl.val ≤ 2 ^ 46)
+    (hleaf_lt : leaf_idx.val < 2 ^ hl.val)
+    (hsig_bd : auth_off.val + hl.val * 16 ≤ sig.val.length) :
+    verified_path.walk_ht_path_with B p leaf sig auth_off layer tree hl leaf_idx ⦃ out =>
+      bytesToList out = BlincsSpec.walkHtPathSpec (bytesToList p) (bytesToList leaf)
+        (sliceToList sig) auth_off.val layer.val tree.val hl.val leaf_idx.val ⦄ := by
+  unfold verified_path.walk_ht_path_with verified_path.walk_ht_path_with_loop BlincsSpec.walkHtPathSpec
+  have hmax := usize_max_ge
+  have hN : shape.N.val = 16 := by unfold shape.N; rfl
+  have hsig_u : sig.val.length ≤ Usize.max := by
+    have := (Slice.len sig).hBounds
+    have h1 : (Slice.len sig).val = sig.val.length := rfl
+    have hum : Usize.max = 2 ^ UScalarTy.Usize.numBits - 1 := by simp [Usize.max, Usize.numBits]
+    omega
+  apply loop.spec_decr_nat
+    (inv := fun s => 1 ≤ s.2.2.val ∧ s.2.2.val ≤ hl.val + 1 ∧
+      s.2.1.val < 2 ^ (hl.val + 1 - s.2.2.val) ∧
+      BlincsSpec.walkHtPathSpec.climb (bytesToList p) (sliceToList sig) auth_off.val layer.val tree.val hl.val
+        1 (bytesToList leaf) leaf_idx.val =
+      BlincsSpec.walkHtPathSpec.climb (bytesToList p) (sliceToList sig) auth_off.val layer.val tree.val hl.val
+        s.2.2.val (bytesToList s.1) s.2.1.val)
+    (measure := fun s => hl.val + 1 - s.2.2.val)
+  · intro ⟨cur, u, h⟩ ⟨hh1, hh_le, hu_lt, hclimb⟩; dsimp only at hh1 hh_le hu_lt hclimb
+    unfold verified_path.walk_ht_path_with_loop.body
+    by_cases hle : h <= hl
+    · simp only [hle, ↓reduceIte]; have hhv : h.val ≤ hl.val := hle
+      step as ⟨hm1, hhm1⟩
+      step as ⟨hm1_u, hhm1_u⟩
+      have hhm1_val : hm1_u.val = h.val - 1 := by
+        rw [hhm1_u]; change (BitVec.setWidth System.Platform.numBits hm1.bv).toNat = h.val - 1
+        rw [BitVec.toNat_setWidth]
+        have hlt : hm1.val < 2 ^ System.Platform.numBits := by
+          have hb : hm1.val < 256 := hm1.hBounds
+          cases System.Platform.numBits_eq with | inl h32 => rw [h32]; omega | inr h64 => rw [h64]; omega
+        change hm1.val % 2 ^ System.Platform.numBits = h.val - 1
+        rw [Nat.mod_eq_of_lt hlt]; exact hhm1
+      step as ⟨mul16, hmul16⟩
+      rw [hN] at hmul16
+      step as ⟨off, hoff⟩
+      step with rust_read_node16_spec sig off (by omega) as ⟨sib, hsib⟩
+      step as ⟨bit, hbit, _⟩
+      have hbit_mod : bit.val = u.val % 2 := by rw [hbit, u64_and1_val]
+      have hpair_step : (if bit = 0#u64 then verified_path.pack_pair16 cur sib else verified_path.pack_pair16 sib cur) ⦃ pair =>
+          bytesToList pair = if (u.val % 2 == 0) then bytesToList cur ++ bytesToList sib else bytesToList sib ++ bytesToList cur ⦄ := by
+        by_cases hz : bit = 0#u64
+        · simp only [hz, ↓reduceIte]
+          have hm0 : u.val % 2 = 0 := by have : bit.val = 0 := congrArg UScalar.val hz; omega
+          simp only [hm0, beq_self_eq_true, ↓reduceIte]; exact rust_pack_pair16_spec cur sib
+        · simp only [hz, ↓reduceIte]
+          have hm1' : u.val % 2 ≠ 0 := by intro h0; exact hz (UScalar.eq_of_val_eq (by change bit.val = 0; omega))
+          simp only [beq_false_of_ne hm1', Bool.false_eq_true, ↓reduceIte]; exact rust_pack_pair16_spec sib cur
+      step with hpair_step as ⟨pair, hpair⟩
+      step as ⟨u1, hu1, _⟩
+      have hu1_div : u1.val = u.val / 2 := by rw [hu1, Nat.shiftRight_eq_div_pow]
+      have hu1_lt : u1.val < 2 ^ (hl.val - h.val) := by
+        have hpow : 2 ^ (hl.val + 1 - h.val) = 2 * 2 ^ (hl.val - h.val) := by
+          have : hl.val + 1 - h.val = (hl.val - h.val) + 1 := by omega
+          rw [this, Nat.pow_succ, Nat.mul_comm]
+        omega
+      have hq_bd : tree.val * 2 ^ hl.val + (2 ^ (hl.val - h.val) + u1.val) < 2 ^ 46 := by
+        have h2le : 2 * 2 ^ (hl.val - h.val) ≤ 2 ^ hl.val := by
+          have : 2 ^ (hl.val - h.val + 1) ≤ 2 ^ hl.val := Nat.pow_le_pow_right (n := 2) (by decide) (by omega)
+          rw [Nat.pow_succ, Nat.mul_comm] at this; exact this
+        have hmul : (tree.val + 1) * 2 ^ hl.val = tree.val * 2 ^ hl.val + 2 ^ hl.val := by rw [Nat.add_mul, Nat.one_mul]
+        omega
+      step with rust_shape_t_ht_node_spec layer tree hl h u1 hlay hhl40 hh1 hhv hu1_lt hq_bd as ⟨ctr, hctr, _⟩
+      step with hB.thash16_in32_spec p pair ctr as ⟨cur1, hcur1⟩
+      step as ⟨h1, hh1'⟩
+      refine ⟨by omega, by omega, by rw [show hl.val + 1 - h1.val = hl.val - h.val by omega]; exact hu1_lt, ?_, by omega⟩
+      rw [hclimb]
+      conv_lhs => unfold BlincsSpec.walkHtPathSpec.climb
+      simp only [show ¬ (h.val > hl.val) by omega, ↓reduceIte]
+      rw [hcur1, hpair, hctr, hsib, show off.val = auth_off.val + (h.val - 1) * 16 by omega,
+          show h.val + 1 = h1.val by omega, ← hu1_div]
+    · simp only [hle, ↓reduceIte]; apply wp_ok; dsimp only
+      have hgt : h.val > hl.val := by have : ¬ (h.val ≤ hl.val) := hle; omega
+      rw [hclimb]; conv_rhs => unfold BlincsSpec.walkHtPathSpec.climb
+      simp only [hgt, ↓reduceIte]
+  · refine ⟨by simp, by change 1 ≤ hl.val + 1; omega, by simpa using hleaf_lt, rfl⟩
+
+private theorem verify_fors_loop1_inner_spec (j : Std.U64) (sig : Slice Std.U8)
+    (y : Array (Array Std.U8 16#usize) 11#usize) (idx : Array Std.U16 11#usize)
+    (pairs : Array (Array Std.U8 32#usize) 11#usize) (nctrs : Array Std.U64 11#usize)
+    (fbase : Std.U64) (start_off off : Std.Usize) (h : Std.Usize) (hlev : Std.U16)
+    (_hj : j.val < 2 ^ 46)
+    (hfbase_val : fbase.val = BlincsSpec.tFors 3 j.val 0 0)
+    (hfbase_mod16 : fbase.val % 2 ^ 16 = 0)
+    (hh1 : 1 ≤ h.val) (hh12 : h.val ≤ 12)
+    (hhlev_val : hlev.val = 2 ^ (12 - h.val))
+    (hoff : off.val = start_off.val + h.val * 11 * 16)
+    (hsig_bd : start_off.val + 2288 ≤ sig.val.length)
+    (hidx_lt : ∀ t (ht : t < 11), (idx.val[t]'(by have hi : idx.val.length = 11 := idx.property; omega)).val < 2 ^ (13 - h.val)) :
+    verified_path.verify_fors_with_loop1_loop0 sig y idx pairs nctrs fbase off hlev 0#usize ⦃ q =>
+      q.2.2.2.val = start_off.val + (h.val + 1) * 11 * 16 ∧
+      ∀ t (ht : t < 11),
+        let prev_idx := (idx.val[t]'(by have hi : idx.val.length = 11 := idx.property; omega)).val
+        let sib := ((sliceToList sig).drop (start_off.val + (h.val * 11 + t) * 16)).take 16
+        let cur := bytesToList (y.val[t]'(by have hy : y.val.length = 11 := y.property; omega))
+        (q.1.val[t]'(by have hq1 : q.1.val.length = 11 := q.1.property; omega)).val = prev_idx / 2 ∧
+        bytesToList (q.2.1.val[t]'(by have hq2 : q.2.1.val.length = 11 := q.2.1.property; omega)) =
+          (if prev_idx % 2 == 0 then cur ++ sib else sib ++ cur) ∧
+        u64ToUInt64 (q.2.2.1.val[t]'(by have hq3 : q.2.2.1.val.length = 11 := q.2.2.1.property; omega)) =
+          UInt64.ofNat (BlincsSpec.tForsNode j.val t h.val (prev_idx / 2)) ⦄ := by
+  have hmax := usize_max_ge
+  have hN : shape.N.val = 16 := by unfold shape.N; rfl
+  have hFK : shape.FORS_K.val = 11 := by unfold shape.FORS_K; rfl
+  have hsig_u : sig.val.length ≤ Usize.max := by
+    have := (Slice.len sig).hBounds
+    have h1 : (Slice.len sig).val = sig.val.length := rfl
+    have hum : Usize.max = 2 ^ UScalarTy.Usize.numBits - 1 := by simp [Usize.max, Usize.numBits]
+    omega
+  unfold verified_path.verify_fors_with_loop1_loop0
+  apply loop.spec_decr_nat
+    (inv := fun r => ∃ (ht11 : r.2.2.2.2.val ≤ 11),
+      r.2.2.2.1.val = start_off.val + (h.val * 11 + r.2.2.2.2.val) * 16 ∧
+      (∀ t (ht1 : r.2.2.2.2.val ≤ t) (ht2 : t < 11),
+        r.1.val[t]'(by have hi : r.1.val.length = 11 := r.1.property; omega) =
+          idx.val[t]'(by have hi : idx.val.length = 11 := idx.property; omega)) ∧
+      (∀ t (ht : t < r.2.2.2.2.val),
+        let prev_idx := (idx.val[t]'(by have hi : idx.val.length = 11 := idx.property; omega)).val
+        let sib := ((sliceToList sig).drop (start_off.val + (h.val * 11 + t) * 16)).take 16
+        let cur := bytesToList (y.val[t]'(by have hy : y.val.length = 11 := y.property; omega))
+        (r.1.val[t]'(by have hi : r.1.val.length = 11 := r.1.property; omega)).val = prev_idx / 2 ∧
+        bytesToList (r.2.1.val[t]'(by have hp : r.2.1.val.length = 11 := r.2.1.property; omega)) =
+          (if prev_idx % 2 == 0 then cur ++ sib else sib ++ cur) ∧
+        u64ToUInt64 (r.2.2.1.val[t]'(by have hn : r.2.2.1.val.length = 11 := r.2.2.1.property; omega)) =
+          UInt64.ofNat (BlincsSpec.tForsNode j.val t h.val (prev_idx / 2))))
+    (measure := fun r => 11 - r.2.2.2.2.val)
+  · intro ⟨idx', pr', nc', off', t⟩ ⟨ht11, hoff', hpres, hdone⟩
+    dsimp only at ht11 hoff' hpres hdone
+    unfold verified_path.verify_fors_with_loop1_loop0.body
+    by_cases hlt : t < shape.FORS_K
+    · simp only [hlt, ↓reduceIte]; have htv : t.val < 11 := by have : t.val < shape.FORS_K.val := hlt; omega
+      step with rust_read_node16_spec sig off' (by omega) as ⟨sib, hsib⟩
+      step as ⟨off1, hoff1⟩
+      step as ⟨iv, hiv⟩
+      have hiv_eq : iv = idx.val[t.val]'(by have hi : idx.val.length = 11 := idx.property; omega) := by
+        rw [hiv, hpres t.val (Nat.le_refl _) htv]
+      step as ⟨bit, hbit, _⟩
+      have hbit_mod : bit.val = iv.val % 2 := by rw [hbit, u16_and1_val]
+      have hpr_step : (if bit = 0#u16 then do let a1 ← Array.index_usize y t; verified_path.pack_pair16 a1 sib
+          else do let a1 ← Array.index_usize y t; verified_path.pack_pair16 sib a1) ⦃ a =>
+            bytesToList a = if iv.val % 2 == 0 then
+              bytesToList (y.val[t.val]'(by have hy : y.val.length = 11 := y.property; omega)) ++ bytesToList sib
+            else bytesToList sib ++ bytesToList (y.val[t.val]'(by have hy : y.val.length = 11 := y.property; omega)) ⦄ := by
+        by_cases hz : bit = 0#u16
+        · simp only [hz, ↓reduceIte]
+          have hm0 : iv.val % 2 = 0 := by have : bit.val = 0 := congrArg UScalar.val hz; omega
+          simp only [hm0, beq_self_eq_true, ↓reduceIte]
+          step as ⟨a1, ha1⟩; step with rust_pack_pair16_spec a1 sib as ⟨a, ha⟩; rw [ha, ha1]
+        · simp only [hz, ↓reduceIte]
+          have hm1 : iv.val % 2 ≠ 0 := by intro h0; exact hz (UScalar.eq_of_val_eq (by change bit.val = 0; omega))
+          simp only [beq_false_of_ne hm1, Bool.false_eq_true, ↓reduceIte]
+          step as ⟨a1, ha1⟩; step with rust_pack_pair16_spec sib a1 as ⟨a, ha⟩; rw [ha, ha1]
+      step with hpr_step as ⟨a, ha⟩
+      step as ⟨pr1, hpr1⟩
+      step as ⟨iv_div, hiv_div, _⟩
+      have hiv_div_val : iv_div.val = iv.val / 2 := by rw [hiv_div, Nat.shiftRight_eq_div_pow]
+      step as ⟨idx1, hidx1⟩
+      step as ⟨t64, ht64⟩
+      have ht64_val : t64.val = t.val := by
+        rw [ht64]; change (BitVec.setWidth 64 t.bv).toNat = t.val
+        rw [BitVec.toNat_setWidth]; change t.val % 2 ^ 64 = t.val; exact Nat.mod_eq_of_lt (by omega)
+      step as ⟨t12, ht12, _⟩
+      have ht12_val : t12.val = t.val * 2 ^ 12 := by
+        have h1 : t64.val <<< 12 = t.val * 2 ^ 12 := by rw [ht64_val, Nat.shiftLeft_eq]
+        have hu64 : U64.size = 2 ^ 64 := by simp [U64.size, U64.numBits]
+        rw [hu64] at ht12
+        rw [ht12, h1, Nat.mod_eq_of_lt (by omega)]
+      step as ⟨fbt, hfbt, _⟩
+      step as ⟨iv_read, hiv_read⟩
+      have hiv_read_eq : iv_read = iv_div := by rw [hiv_read, hidx1, array_set_get_self]
+      step as ⟨low12, hlow12, _⟩
+      have hfrom_step : lift (core.convert.num.FromU64U16.from low12) ⦃ y => y.val = low12.val ⦄ := by
+        apply wp_ok; exact core.convert.num.FromU64U16.from_val_eq low12
+      step with hfrom_step as ⟨low12_64, hlow12_64⟩
+      step as ⟨ctr, hctr, _⟩
+      step as ⟨nc1, hnc1⟩
+      step as ⟨t1, ht1⟩
+      have hiv_div_lt : iv_div.val < 2 ^ (12 - h.val) := by
+        have hlt_prev := hidx_lt t.val htv
+        have hpow : 2 ^ (13 - h.val) = 2 * 2 ^ (12 - h.val) := by
+          have : 13 - h.val = (12 - h.val) + 1 := by omega
+          rw [this, Nat.pow_succ, Nat.mul_comm]
+        rw [← hiv_eq] at hlt_prev; omega
+      have hlow12_val : low12.val = 2 ^ (12 - h.val) + iv_div.val := by
+        have hveq : low12 = (hlev ||| iv_read) := UScalar.eq_of_val_eq hlow12
+        rw [hveq, u16_or_low_eq hlev iv_read (12 - h.val) (by rw [hhlev_val]; exact Nat.mod_self _) (by rw [hiv_read_eq]; exact hiv_div_lt),
+            hhlev_val, hiv_read_eq]
+      have hlow12_lt : low12.val < 2 ^ 12 := by
+        have h2le : 2 * 2 ^ (12 - h.val) ≤ 2 ^ 12 := by
+          have : 2 ^ (12 - h.val + 1) ≤ 2 ^ 12 := Nat.pow_le_pow_right (n := 2) (by decide) (by omega)
+          rw [Nat.pow_succ, Nat.mul_comm] at this; exact this
+        omega
+      have hctr_u64 : u64ToUInt64 ctr = UInt64.ofNat (BlincsSpec.tForsNode j.val t.val h.val (iv.val / 2)) := by
+        have hfbt_val : fbt.val = fbase.val + t.val * 2 ^ 12 := by
+          have hveq : fbt = (fbase ||| t12) := UScalar.eq_of_val_eq hfbt
+          rw [hveq, u64_or_low_eq fbase t12 16 hfbase_mod16 (by omega), ht12_val]
+        have hfbt_mod12 : fbt.val % 2 ^ 12 = 0 := by
+          rw [hfbt_val]
+          have h1 : fbase.val = (fbase.val / 2 ^ 16) * 2 ^ 16 := by
+            have hdm := Nat.div_add_mod fbase.val (2 ^ 16); rw [hfbase_mod16, Nat.add_zero, Nat.mul_comm] at hdm; exact hdm.symm
+          rw [h1, show fbase.val / 2 ^ 16 * 2 ^ 16 + t.val * 2 ^ 12 = (fbase.val / 2 ^ 16 * 16 + t.val) * 2 ^ 12 by
+            rw [Nat.add_mul, Nat.mul_assoc]; rfl]
+          exact Nat.mul_mod_left _ _
+        have hctr_val : ctr.val = BlincsSpec.tForsNode j.val t.val h.val (iv.val / 2) := by
+          have hveq : ctr = (fbt ||| low12_64) := UScalar.eq_of_val_eq hctr
+          rw [hveq, u64_or_low_eq fbt low12_64 12 hfbt_mod12 (by omega), hfbt_val, hfbase_val, hlow12_64, hlow12_val, hiv_div_val]
+          unfold BlincsSpec.tForsNode BlincsSpec.tFors
+          simp only [Nat.zero_mul, Nat.add_zero]
+        exact u64_ofNat_eq ctr _ hctr_val
+      refine ⟨⟨by omega, by omega, ?_, ?_⟩, by omega⟩
+      · intro k hk1 hk2
+        rw [hidx1, array_set_get_ne _ _ _ _ _ (by omega)]; exact hpres k (by omega) hk2
+      · intro k hk
+        by_cases hkt : k = t.val
+        · subst hkt; refine ⟨?_, ?_, ?_⟩
+          · rw [hidx1, array_set_get_self, hiv_div_val, hiv_eq]
+          · rw [hpr1, array_set_get_self, ha, hsib, hiv_eq, hoff']
+          · rw [hnc1, array_set_get_self, hctr_u64, hiv_eq]
+        · refine ⟨?_, ?_, ?_⟩
+          · rw [hidx1, array_set_get_ne _ _ _ _ _ (by omega)]; exact (hdone k (by omega)).1
+          · rw [hpr1, array_set_get_ne _ _ _ _ _ (by omega)]; exact (hdone k (by omega)).2.1
+          · rw [hnc1, array_set_get_ne _ _ _ _ _ (by omega)]; exact (hdone k (by omega)).2.2
+    · simp only [hlt, ↓reduceIte]; apply wp_ok; dsimp only
+      have ht_eq11 : t.val = 11 := by have : ¬ (t.val < shape.FORS_K.val) := hlt; omega
+      exact ⟨by omega, fun k hk => hdone k (by omega)⟩
+  · exact ⟨Nat.zero_le _, by change off.val = start_off.val + (h.val * 11 + 0) * 16; omega,
+      fun _ _ _ => rfl, fun k hk => absurd hk (Nat.not_lt_zero k)⟩
+
+theorem rust_verify_fors_with_spec {T : Type _} (B : blincs_verify_kernels.VerifyBackend T)
+    (hB : VerifyBackendSound B) (p : Array Std.U8 32#usize) (j : Std.U64)
+    (xs : Array Std.U16 11#usize) (sig : Slice Std.U8) (start_off : Std.Usize)
+    (hj : j.val < 2 ^ 46)
+    (hxs_lt : ∀ i (hi : i < 11), (xs.val[i]'(by have h : xs.val.length = 11 := xs.property; omega)).val < 4096)
+    (hsig_bd : start_off.val + 2288 ≤ sig.val.length) :
+    verified_path.verify_fors_with B p j xs sig start_off ⦃ out =>
+      bytesToList out = BlincsSpec.forsVerifyPKSpec (bytesToList p) j.val
+        (xs.val.map (fun w => w.val)) (sliceToList sig) start_off.val ⦄ := by
+  unfold verified_path.verify_fors_with BlincsSpec.forsVerifyPKSpec
+  have hmax := usize_max_ge
+  have hN : shape.N.val = 16 := by unfold shape.N; rfl
+  have hFK : shape.FORS_K.val = 11 := by unfold shape.FORS_K; rfl
+  have hFA : shape.FORS_A.val = 12 := by unfold shape.FORS_A; rfl
+  have hsig_u : sig.val.length ≤ Usize.max := by
+    have := (Slice.len sig).hBounds
+    have h1 : (Slice.len sig).val = sig.val.length := rfl
+    have hum : Usize.max = 2 ^ UScalarTy.Usize.numBits - 1 := by simp [Usize.max, Usize.numBits]
+    omega
+  have hloop0 :
+      verified_path.verify_fors_with_loop0 j xs sig start_off
+        (Array.repeat 11#usize (Array.repeat 16#usize 0#u8)) (Array.repeat 11#usize 0#u64) 0#usize ⦃ r =>
+          ∀ t (ht : t < 11),
+            bytesToList (r.1.val[t]'(by have h : r.1.val.length = 11 := r.1.property; omega)) =
+              ((sliceToList sig).drop (start_off.val + t * 16)).take 16 ∧
+            u64ToUInt64 (r.2.val[t]'(by have h : r.2.val.length = 11 := r.2.property; omega)) =
+              UInt64.ofNat (BlincsSpec.tForsLeaf j.val t (xs.val[t]'(by have h : xs.val.length = 11 := xs.property; omega)).val) ⦄ := by
+    unfold verified_path.verify_fors_with_loop0
+    apply loop.spec_decr_nat
+      (inv := fun s => ∃ (hi : s.2.2.val ≤ 11),
+        ∀ t (ht : t < s.2.2.val),
+          bytesToList (s.1.val[t]'(by have h : s.1.val.length = 11 := s.1.property; omega)) =
+            ((sliceToList sig).drop (start_off.val + t * 16)).take 16 ∧
+          u64ToUInt64 (s.2.1.val[t]'(by have h : s.2.1.val.length = 11 := s.2.1.property; omega)) =
+            UInt64.ofNat (BlincsSpec.tForsLeaf j.val t (xs.val[t]'(by have h : xs.val.length = 11 := xs.property; omega)).val))
+      (measure := fun s => 11 - s.2.2.val)
+    · intro ⟨lin, lctr, i⟩ ⟨hi, hinv⟩; dsimp only at hi hinv
+      unfold verified_path.verify_fors_with_loop0.body
+      by_cases hlt : i < shape.FORS_K
+      · simp only [hlt, ↓reduceIte]; have hiv : i.val < 11 := by have : i.val < shape.FORS_K.val := hlt; omega
+        step as ⟨i1, hi1⟩; rw [hN] at hi1; step as ⟨i2, hi2⟩
+        step with rust_read_node16_spec sig i2 (by omega) as ⟨a, ha⟩
+        step as ⟨lin1, hlin1⟩; step as ⟨i3, hi3⟩
+        have hi3_val : i3.val = i.val := by
+          rw [hi3]; change (BitVec.setWidth 8 i.bv).toNat = i.val
+          rw [BitVec.toNat_setWidth]; change i.val % 2 ^ 8 = i.val; exact Nat.mod_eq_of_lt (by omega)
+        step as ⟨i4, hi4⟩
+        step with rust_shape_t_fors_leaf_spec j i3 i4 hj (by omega) (by rw [hi4]; exact hxs_lt i.val hiv) as ⟨i5, hi5⟩
+        step as ⟨lctr1, hlctr1⟩; step as ⟨i6, hi6⟩
+        refine ⟨⟨by omega, ?_⟩, by omega⟩
+        intro t ht
+        by_cases hti : t = i.val
+        · subst hti; constructor
+          · rw [hlin1, array_set_get_self, ha]; congr 2; omega
+          · rw [hlctr1, array_set_get_self, hi5, hi3_val, hi4]
+        · constructor
+          · rw [hlin1, array_set_get_ne _ _ _ _ _ (by omega)]; exact (hinv t (by omega)).1
+          · rw [hlctr1, array_set_get_ne _ _ _ _ _ (by omega)]; exact (hinv t (by omega)).2
+      · simp only [hlt, ↓reduceIte]; apply wp_ok; dsimp only
+        have hi11 : i.val = 11 := by have : ¬ (i.val < shape.FORS_K.val) := hlt; omega
+        exact fun t ht => hinv t (by omega)
+    · exact ⟨Nat.zero_le _, fun t ht => absurd ht (Nat.not_lt_zero t)⟩
+  step with hloop0 as ⟨leaves_in, leaf_ctrs, hlin⟩
+  step with hB.thash16_in16_x11_spec p leaves_in leaf_ctrs as ⟨y0, hy0⟩
+  step with rust_shape_t_fors_spec 3#u8 j 0#u8 0#u16 (by decide) hj (by decide) (by decide) as ⟨fbase, hfbase_u64, hfbase_val⟩
+  have hfbase_mod16 : fbase.val % 2 ^ 16 = 0 := by rw [hfbase_val]; exact tFors_0_0_mod16 3 j.val
+  step as ⟨off0_mul, hoff0_mul⟩; rw [hFK, hN] at hoff0_mul
+  step as ⟨off0, hoff0⟩
+  have hloop1 :
+      verified_path.verify_fors_with_loop1 B p sig y0 xs
+        (Array.repeat 11#usize (Array.repeat 32#usize 0#u8)) (Array.repeat 11#usize 0#u64) fbase off0 1#usize ⦃ yF =>
+          ∀ t (ht : t < 11),
+            bytesToList (yF.val[t]'(by have h : yF.val.length = 11 := yF.property; omega)) =
+              BlincsSpec.forsClimbTree (bytesToList p) j.val t (sliceToList sig) start_off.val
+                ((xs.val.map (fun w => w.val)).getD t 0) ⦄ := by
+    unfold verified_path.verify_fors_with_loop1
+    apply loop.spec_decr_nat
+      (inv := fun s => ∃ (hh1 : 1 ≤ s.2.2.2.2.2.val) (hh13 : s.2.2.2.2.2.val ≤ 13),
+        s.2.2.2.2.1.val = start_off.val + s.2.2.2.2.2.val * 11 * 16 ∧
+        ∀ t (ht : t < 11),
+          (s.2.1.val[t]'(by have h : s.2.1.val.length = 11 := s.2.1.property; omega)).val < 2 ^ (13 - s.2.2.2.2.2.val) ∧
+          BlincsSpec.forsClimbTree (bytesToList p) j.val t (sliceToList sig) start_off.val
+            ((xs.val.map (fun w => w.val)).getD t 0) =
+          BlincsSpec.forsClimbTree.climb (bytesToList p) j.val t (sliceToList sig) start_off.val
+            s.2.2.2.2.2.val (bytesToList (s.1.val[t]'(by have h : s.1.val.length = 11 := s.1.property; omega)))
+            (s.2.1.val[t]'(by have h : s.2.1.val.length = 11 := s.2.1.property; omega)).val)
+      (measure := fun s => 13 - s.2.2.2.2.2.val)
+    · intro ⟨y, idx, pairs, nctrs, off, h⟩ ⟨hh1, hh13, hoff, hinv⟩
+      dsimp only at hh1 hh13 hoff hinv
+      unfold verified_path.verify_fors_with_loop1.body
+      by_cases hle : h <= shape.FORS_A
+      · simp only [hle, ↓reduceIte]; have hhv : h.val ≤ 12 := by have : h.val ≤ shape.FORS_A.val := hle; omega
+        step as ⟨shf, hshf⟩
+        have hshf_val : shf.val = 12 - h.val := by omega
+        step as ⟨hlev, hhlev, _⟩
+        have hhlev_val : hlev.val = 2 ^ (12 - h.val) := by
+          have hpow16 : 2 ^ (12 - h.val) < 2 ^ 16 :=
+            Nat.lt_of_le_of_lt (Nat.pow_le_pow_right (n := 2) (by decide) (by omega : 12 - h.val ≤ 11)) (by decide)
+          have h1 : 1 <<< shf.val = 2 ^ (12 - h.val) := by
+            rw [Nat.shiftLeft_eq, Nat.one_mul, hshf_val]
+          have hu16 : U16.size = 2 ^ 16 := by simp [U16.size, U16.numBits]
+          rw [hu16] at hhlev
+          rw [hhlev, h1, Nat.mod_eq_of_lt hpow16]
+        step with verify_fors_loop1_inner_spec j sig y idx pairs nctrs fbase start_off off h hlev hj
+          hfbase_val hfbase_mod16 hh1 hhv hhlev_val hoff hsig_bd (fun t ht => (hinv t ht).1)
+          as ⟨idx1, pairs1, nctrs1, off1, hoff1, hinner_t⟩
+        step with hB.thash16_in32_x11_spec p pairs1 nctrs1 as ⟨y1, hy1⟩
+        step as ⟨h1, hh1'⟩
+        refine ⟨⟨by omega, by omega, by rw [hoff1]; congr 2; omega, ?_⟩, by omega⟩
+        intro t ht
+        have ⟨hidx1_t, hpr1_t, hnc1_t⟩ := hinner_t t ht
+        have ⟨hlt_prev, hcl_prev⟩ := hinv t ht
+        constructor
+        · have hpow : 2 ^ (13 - h.val) = 2 * 2 ^ (13 - h1.val) := by
+            have : 13 - h.val = (13 - h1.val) + 1 := by omega
+            rw [this, Nat.pow_succ, Nat.mul_comm]
+          omega
+        · rw [hcl_prev]
+          conv_lhs => unfold BlincsSpec.forsClimbTree.climb
+          simp only [show ¬ (h.val > 12) by omega, ↓reduceIte]
+          rw [hy1 t ht, hpr1_t, hnc1_t, hidx1_t, show h.val + 1 = h1.val by omega]
+      · simp only [hle, ↓reduceIte]; apply wp_ok; dsimp only
+        have hh_eq13 : h.val = 13 := by have : ¬ (h.val ≤ shape.FORS_A.val) := hle; omega
+        intro t ht
+        have hcl := (hinv t ht).2
+        rw [hcl]; conv_rhs => unfold BlincsSpec.forsClimbTree.climb
+        simp only [show h.val > 12 by omega, ↓reduceIte]
+    · dsimp only
+      refine ⟨by decide, by decide, by change off0.val = start_off.val + 1 * 11 * 16; omega, ?_⟩
+      intro t ht
+      have hgetd : (xs.val.map (fun w => w.val)).getD t 0 = (xs.val[t]'(by have h : xs.val.length = 11 := xs.property; omega)).val := by
+        rw [List.getD_eq_getElem _ _ (by simp; omega), List.getElem_map]
+      constructor
+      · have := hxs_lt t ht; change (xs.val[t]'_).val < 2 ^ (13 - 1); omega
+      · unfold BlincsSpec.forsClimbTree
+        rw [hgetd, hy0 t ht, (hlin t ht).1, (hlin t ht).2]; rfl
+  step with hloop1 as ⟨y1, hy1⟩
+  step with rust_fold11_with_spec B hB p j hj y1 as ⟨out, hout⟩
+  rw [hout]
+  have hfun : (fun i => if h : i < 11 then bytesToList (y1.val[i]'(by have hr : y1.val.length = 11 := y1.property; omega)) else []) =
+      fun i => if i < 11 then BlincsSpec.forsClimbTree (bytesToList p) j.val i (sliceToList sig) start_off.val
+        ((xs.val.map (fun w => w.val)).getD i 0) else [] := by
+    funext i; by_cases hi : i < 11 <;> simp [hi, hy1]
+  unfold BlincsSpec.fold11Spec
+  simp only [show (0 : Nat) < 11 by decide, show (1 : Nat) < 11 by decide, show (2 : Nat) < 11 by decide,
+    show (3 : Nat) < 11 by decide, show (4 : Nat) < 11 by decide, show (5 : Nat) < 11 by decide,
+    show (6 : Nat) < 11 by decide, show (7 : Nat) < 11 by decide, show (8 : Nat) < 11 by decide,
+    show (9 : Nat) < 11 by decide, show (10 : Nat) < 11 by decide, ↓reduceDIte, hy1]
+
+-- ========================================================================== --
+-- 3. Parametric 4-Wave WOTS-MT SIMD Schedule (`22+22+22+23 = 89`)            --
+--    ≡ Sequential `BlincsSpec.wotsVerifyPKSpec`                              --
+-- ========================================================================== --
+
+private theorem wotsChainWalk_snoc (p : List UInt8) (l pos c : Nat) (v : List UInt8) (s k : Nat) :
+    BlincsSpec.thash16 p (BlincsSpec.wotsChainWalk p l pos c v s k) 16
+      (UInt64.ofNat (BlincsSpec.tWotsChain l pos c (s + k))) =
+      BlincsSpec.wotsChainWalk p l pos c v s (k + 1) := by
+  induction k generalizing v s with
+  | zero => simp [BlincsSpec.wotsChainWalk]
+  | succ m ih =>
+    unfold BlincsSpec.wotsChainWalk
+    rw [show s + (m + 1) = (s + 1) + m by omega]
+    exact ih _ (s + 1)
+
+private theorem tWotsChain_0_0_mod8 (l pos : Nat) : BlincsSpec.tWotsChain l pos 0 0 % 2 ^ 8 = 0 := by
+  have h : BlincsSpec.tWotsChain l pos 0 0 =
+      (pos / 2 ^ 40 * 2 ^ 50 + 2 ^ 46 + l * 2 ^ 41 + BlincsSpec.lo40 pos) * 2 ^ 8 := by
+    unfold BlincsSpec.tWotsChain BlincsSpec.hi6
+    rw [Nat.zero_mul, Nat.add_zero, Nat.add_mul, Nat.add_mul, Nat.add_mul,
+        Nat.mul_assoc, Nat.mul_assoc, ← Nat.pow_add, ← Nat.pow_add, ← Nat.pow_add,
+        show (50 + 8 : Nat) = 58 by decide, show (46 + 8 : Nat) = 54 by decide,
+        show (41 + 8 : Nat) = 49 by decide]
+  rw [h]; exact Nat.mul_mod_left _ _
+
+private theorem rust_wots_ctr_spec (ch_base : Std.U64) (c st : Std.U8) (l pos : Nat)
+    (hbase : ch_base.val = BlincsSpec.tWotsChain l pos 0 0)
+    (hc : c.val < 64) (hst : st.val < 4) :
+    verified_path.wots_ctr ch_base c st ⦃ r =>
+      u64ToUInt64 r = UInt64.ofNat (BlincsSpec.tWotsChain l pos c.val st.val) ⦄ := by
+  unfold verified_path.wots_ctr
+  step as ⟨c64, hc64⟩
+  have hc64_val : c64.val = c.val := by
+    rw [hc64]; change (BitVec.setWidth 64 c.bv).toNat = c.val
+    rw [BitVec.toNat_setWidth]; change c.val % 2 ^ 64 = c.val; exact Nat.mod_eq_of_lt (by omega)
+  step as ⟨c4, hc4, _⟩
+  have hc4_val : c4.val = c.val * 4 := by
+    have h1 : c64.val <<< 2 = c.val * 4 := by rw [hc64_val, Nat.shiftLeft_eq]
+    have hu64 : U64.size = 2 ^ 64 := by simp [U64.size, U64.numBits]
+    rw [hu64] at hc4; rw [hc4, h1, Nat.mod_eq_of_lt (by omega)]
+  step as ⟨i2, hi2, _⟩
+  step as ⟨st64, hst64⟩
+  have hst64_val : st64.val = st.val := by
+    rw [hst64]; change (BitVec.setWidth 64 st.bv).toNat = st.val
+    rw [BitVec.toNat_setWidth]; change st.val % 2 ^ 64 = st.val; exact Nat.mod_eq_of_lt (by omega)
+  have hmod8 : ch_base.val % 2 ^ 8 = 0 := by rw [hbase]; exact tWotsChain_0_0_mod8 l pos
+  have hi2_val : i2.val = ch_base.val + c.val * 4 := by
+    have hveq : i2 = (ch_base ||| c4) := UScalar.eq_of_val_eq hi2
+    rw [hveq, u64_or_low_eq ch_base c4 8 hmod8 (by omega), hc4_val]
+  have hi2_mod2 : i2.val % 2 ^ 2 = 0 := by
+    rw [hi2_val]
+    have h1 : ch_base.val = (ch_base.val / 2 ^ 8) * 2 ^ 8 := by
+      have hdm := Nat.div_add_mod ch_base.val (2 ^ 8); rw [hmod8, Nat.add_zero, Nat.mul_comm] at hdm; exact hdm.symm
+    rw [h1, show ch_base.val / 2 ^ 8 * 2 ^ 8 + c.val * 4 = (ch_base.val / 2 ^ 8 * 64 + c.val) * 2 ^ 2 by
+      rw [Nat.add_mul, Nat.mul_assoc]; rfl]
+    exact Nat.mul_mod_left _ _
+  apply u64_ofNat_eq
+  rw [u64_or_low_eq i2 st64 2 hi2_mod2 (by omega), hi2_val, hbase, hst64_val]
+  unfold BlincsSpec.tWotsChain; simp only [Nat.add_zero]
+
+private abbrev u8Val (b : Std.U8) : Nat := b.val
+
+private theorem u8_cast_usize_val (x : Std.U8) : (UScalar.cast .Usize x).val = x.val := by
+  change (BitVec.setWidth System.Platform.numBits x.bv).toNat = x.val
+  rw [BitVec.toNat_setWidth]
+  have hx : x.val < 256 := x.hBounds
+  have hlt : x.val < 2 ^ System.Platform.numBits := by
+    cases System.Platform.numBits_eq with | inl h32 => rw [h32]; omega | inr h64 => rw [h64]; omega
+  exact Nat.mod_eq_of_lt hlt
+
+private theorem array_u8_mem_map {n : Std.Usize} (a : Array Std.U8 n) (i : Nat) (hi : i < a.val.length) :
+    (a.val[i]'hi).val ∈ a.val.map u8Val :=
+  List.mem_map.mpr ⟨a.val[i]'hi, List.getElem_mem hi, rfl⟩
+
+private theorem array_u8_nodup_ne {n : Std.Usize} (a : Array Std.U8 n)
+    (hnd : (a.val.map u8Val).Nodup) (i j : Nat) (hi : i < a.val.length) (hj : j < a.val.length)
+    (hne : i ≠ j) : (a.val[i]'hi).val ≠ (a.val[j]'hj).val := by
+  intro heq
+  have hi' : i < (a.val.map u8Val).length := by rw [List.length_map]; exact hi
+  have hj' : j < (a.val.map u8Val).length := by rw [List.length_map]; exact hj
+  have hget : (a.val.map u8Val)[i]'hi' = (a.val.map u8Val)[j]'hj' := by
+    rw [List.getElem_map, List.getElem_map]; exact heq
+  exact hne ((List.Nodup.getElem_inj_iff hnd).mp hget)
+
+private theorem array_set_get_eq {α : Type} {n : Std.Usize} (a : Array α n) (i : Std.Usize) (v : α)
+    (idx : Nat) (hidx : idx = i.val) (h : idx < (a.set i v).val.length) :
+    (a.set i v).val[idx]'h = v := by
+  subst hidx; exact array_set_get_self a i v h
+
+private theorem list_get_eq_of_idx {α : Type} (l : List α) {i j : Nat} (h : i = j)
+    (hi : i < l.length) (hj : j < l.length) : l[i]'hi = l[j]'hj := by
+  subst h; rfl
+
+private theorem mem_4of4 {α : Type} {a b c d : List α} {x : α} (h : x ∈ a) : x ∈ a ++ b ++ c ++ d :=
+  List.mem_append_left d (List.mem_append_left c (List.mem_append_left b h))
+private theorem mem_3of4 {α : Type} {a b c d : List α} {x : α} (h : x ∈ b) : x ∈ a ++ b ++ c ++ d :=
+  List.mem_append_left d (List.mem_append_left c (List.mem_append_right a h))
+private theorem mem_2of4 {α : Type} {a b c d : List α} {x : α} (h : x ∈ c) : x ∈ a ++ b ++ c ++ d :=
+  List.mem_append_left d (List.mem_append_right (a ++ b) h)
+private theorem mem_1of4 {α : Type} {a b c d : List α} {x : α} (h : x ∈ d) : x ∈ a ++ b ++ c ++ d :=
+  List.mem_append_right (a ++ b ++ c) h
+
+private theorem wots_wave12_gather_w1 {T α : Type _} (B : blincs_verify_kernels.VerifyBackend T)
+    (hB : VerifyBackendSound B) (p : Array Std.U8 32#usize) (ch_base : Std.U64)
+    (l pos : Nat) (hbase : ch_base.val = BlincsSpec.tWotsChain l pos 0 0)
+    (b4 : Array Std.U8 6#usize) (b3 : Array Std.U8 9#usize) (b2 : Array Std.U8 12#usize)
+    (ends : Array (Array Std.U8 16#usize) 64#usize) (init : Nat → List UInt8)
+    (hends : ∀ c (hc : c < 64), bytesToList (ends.val[c]'(by have h : ends.val.length = 64 := ends.property; omega)) = init c)
+    (hb4_lt : ∀ i (hi : i < 6), (b4.val[i]'(by have h : b4.val.length = 6 := b4.property; omega)).val < 64)
+    (hb3_lt : ∀ j (hj : j < 9), (b3.val[j]'(by have h : b3.val.length = 9 := b3.property; omega)).val < 64)
+    (hb2_lt : ∀ k (hk : k < 12), (b2.val[k]'(by have h : b2.val.length = 12 := b2.property; omega)).val < 64)
+    (k : Array (Array Std.U8 16#usize) 22#usize → Array Std.U64 22#usize → Result α) (Q : α → Prop)
+    (hk : ∀ w_b wc3,
+        (∀ i (hi : i < 6), let c := (b4.val[i]'(by have h : b4.val.length = 6 := b4.property; omega)).val
+          bytesToList (w_b.val[i]'(by have h : w_b.val.length = 22 := w_b.property; omega)) =
+            BlincsSpec.wotsChainWalk (bytesToList p) l pos c (init c) 0 1) →
+        (∀ j (hj : j < 9), let c := (b3.val[j]'(by have h : b3.val.length = 9 := b3.property; omega)).val
+          bytesToList (w_b.val[6 + j]'(by have h : w_b.val.length = 22 := w_b.property; omega)) =
+            BlincsSpec.wotsChainWalk (bytesToList p) l pos c (init c) 1 1) →
+        (∀ m (hm : m < 7), let c := (b2.val[m]'(by have h : b2.val.length = 12 := b2.property; omega)).val
+          bytesToList (w_b.val[15 + m]'(by have h : w_b.val.length = 22 := w_b.property; omega)) =
+            BlincsSpec.wotsChainWalk (bytesToList p) l pos c (init c) 2 1) →
+        k w_b wc3 ⦃ Q ⦄) :
+    (do
+      let a := Array.repeat 16#usize 0#u8
+      let w_in := Array.repeat 22#usize a
+      let w_ctr := Array.repeat 22#usize 0#u64
+      let (w_in1, w_ctr1) ← verified_path.wots_wave12_loop0 ch_base b4 ends w_in w_ctr 0#usize
+      let (w_in2, w_ctr2) ← verified_path.wots_wave12_loop1 ch_base b3 ends w_in1 w_ctr1 0#usize
+      let (w_in3, w_ctr3) ← verified_path.wots_wave12_loop2 ch_base b2 ends w_in2 w_ctr2 0#usize
+      let w_b ← B.thash16_in16_x22 p w_in3 w_ctr3
+      k w_b w_ctr3) ⦃ Q ⦄ := by
+  have hmax := usize_max_ge
+  have hl0 : verified_path.wots_wave12_loop0 ch_base b4 ends
+      (Array.repeat 22#usize (Array.repeat 16#usize 0#u8)) (Array.repeat 22#usize 0#u64) 0#usize ⦃ q =>
+        ∀ i (hi : i < 6),
+          let c := (b4.val[i]'(by have h : b4.val.length = 6 := b4.property; omega)).val
+          bytesToList (q.1.val[i]'(by have h : q.1.val.length = 22 := q.1.property; omega)) = init c ∧
+          u64ToUInt64 (q.2.val[i]'(by have h : q.2.val.length = 22 := q.2.property; omega)) =
+            UInt64.ofNat (BlincsSpec.tWotsChain l pos c 0) ⦄ := by
+    unfold verified_path.wots_wave12_loop0
+    apply loop.spec_decr_nat
+      (inv := fun s => ∃ (hi : s.2.2.val ≤ 6), ∀ t (ht : t < s.2.2.val),
+        let c := (b4.val[t]'(by have h : b4.val.length = 6 := b4.property; omega)).val
+        bytesToList (s.1.val[t]'(by have h : s.1.val.length = 22 := s.1.property; omega)) = init c ∧
+        u64ToUInt64 (s.2.1.val[t]'(by have h : s.2.1.val.length = 22 := s.2.1.property; omega)) =
+          UInt64.ofNat (BlincsSpec.tWotsChain l pos c 0))
+      (measure := fun s => 6 - s.2.2.val)
+    · intro ⟨wi, wc, i⟩ ⟨hi, hinv⟩; dsimp only at hi hinv; unfold verified_path.wots_wave12_loop0.body
+      by_cases hlt : i < 6#usize
+      · simp only [hlt, ↓reduceIte]; have hiv : i.val < 6 := hlt
+        step as ⟨c, hc⟩; step as ⟨cu, hcu⟩; have hcu_v : cu.val = c.val := by rw [hcu]; exact u8_cast_usize_val c
+        have hc_lt : c.val < 64 := by rw [hc]; exact hb4_lt i.val hiv
+        step as ⟨a, ha⟩; step as ⟨wi1, hwi1⟩
+        step with rust_wots_ctr_spec ch_base c 0#u8 l pos hbase hc_lt (by decide) as ⟨ct, hct⟩
+        step as ⟨wc1, hwc1⟩; step as ⟨i1, hi1⟩
+        refine ⟨⟨by omega, ?_⟩, by omega⟩
+        intro t ht; by_cases hti : t = i.val
+        · subst hti; refine ⟨?_, ?_⟩
+          · rw [hwi1, array_set_get_self, ha, hends _ (by omega)]; exact congrArg init (hcu_v.trans (congrArg UScalar.val hc))
+          · rw [hwc1, array_set_get_self, hct, hc]
+        · exact ⟨by rw [hwi1, array_set_get_ne _ _ _ _ _ (by omega)]; exact (hinv t (by omega)).1,
+                 by rw [hwc1, array_set_get_ne _ _ _ _ _ (by omega)]; exact (hinv t (by omega)).2⟩
+      · simp only [hlt, ↓reduceIte]; apply wp_ok; dsimp only
+        have hi6 : i.val = 6 := by have : ¬ (i.val < 6) := hlt; omega
+        exact fun t ht => hinv t (by omega)
+    · exact ⟨Nat.zero_le _, fun t ht => absurd ht (Nat.not_lt_zero t)⟩
+  step with hl0 as ⟨wi1, wc1, hwi1⟩
+  have hl1 : verified_path.wots_wave12_loop1 ch_base b3 ends wi1 wc1 0#usize ⦃ q =>
+        (∀ i (hi : i < 6), let c := (b4.val[i]'(by have h : b4.val.length = 6 := b4.property; omega)).val
+          bytesToList (q.1.val[i]'(by have h : q.1.val.length = 22 := q.1.property; omega)) = init c ∧
+          u64ToUInt64 (q.2.val[i]'(by have h : q.2.val.length = 22 := q.2.property; omega)) =
+            UInt64.ofNat (BlincsSpec.tWotsChain l pos c 0)) ∧
+        (∀ j (hj : j < 9), let c := (b3.val[j]'(by have h : b3.val.length = 9 := b3.property; omega)).val
+          bytesToList (q.1.val[6 + j]'(by have h : q.1.val.length = 22 := q.1.property; omega)) = init c ∧
+          u64ToUInt64 (q.2.val[6 + j]'(by have h : q.2.val.length = 22 := q.2.property; omega)) =
+            UInt64.ofNat (BlincsSpec.tWotsChain l pos c 1)) ⦄ := by
+    unfold verified_path.wots_wave12_loop1
+    apply loop.spec_decr_nat
+      (inv := fun s => ∃ (hj : s.2.2.val ≤ 9),
+        (∀ i (hi : i < 6), let c := (b4.val[i]'(by have h : b4.val.length = 6 := b4.property; omega)).val
+          bytesToList (s.1.val[i]'(by have h : s.1.val.length = 22 := s.1.property; omega)) = init c ∧
+          u64ToUInt64 (s.2.1.val[i]'(by have h : s.2.1.val.length = 22 := s.2.1.property; omega)) =
+            UInt64.ofNat (BlincsSpec.tWotsChain l pos c 0)) ∧
+        (∀ t (ht : t < s.2.2.val), let c := (b3.val[t]'(by have h : b3.val.length = 9 := b3.property; omega)).val
+          bytesToList (s.1.val[6 + t]'(by have h : s.1.val.length = 22 := s.1.property; omega)) = init c ∧
+          u64ToUInt64 (s.2.1.val[6 + t]'(by have h : s.2.1.val.length = 22 := s.2.1.property; omega)) =
+            UInt64.ofNat (BlincsSpec.tWotsChain l pos c 1)))
+      (measure := fun s => 9 - s.2.2.val)
+    · intro ⟨wi, wc, j⟩ ⟨hj, hlo, hhi⟩; dsimp only at hj hlo hhi; unfold verified_path.wots_wave12_loop1.body
+      by_cases hlt : j < 9#usize
+      · simp only [hlt, ↓reduceIte]; have hjv : j.val < 9 := hlt
+        step as ⟨c, hc⟩; step as ⟨cu, hcu⟩; have hcu_v : cu.val = c.val := by rw [hcu]; exact u8_cast_usize_val c
+        have hc_lt : c.val < 64 := by rw [hc]; exact hb3_lt j.val hjv
+        step as ⟨a, ha⟩; step as ⟨idx, hidx⟩; step as ⟨wi', hwi'⟩
+        step with rust_wots_ctr_spec ch_base c 1#u8 l pos hbase hc_lt (by decide) as ⟨ct, hct⟩
+        step as ⟨wc', hwc'⟩; step as ⟨j1, hj1⟩
+        refine ⟨⟨by omega, ?_, ?_⟩, by omega⟩
+        · intro i hi; exact ⟨by rw [hwi', array_set_get_ne _ _ _ _ _ (by omega)]; exact (hlo i hi).1,
+                             by rw [hwc', array_set_get_ne _ _ _ _ _ (by omega)]; exact (hlo i hi).2⟩
+        · intro t ht; by_cases htj : t = j.val
+          · subst htj
+            have heq : 6 + j.val = idx.val := by omega
+            have hsw := array_set_get_self wi idx a (by have h : (wi.set idx a).val.length = 22 := (wi.set idx a).property; omega)
+            have hsc := array_set_get_self wc idx ct (by have h : (wc.set idx ct).val.length = 22 := (wc.set idx ct).property; omega)
+            refine ⟨?_, ?_⟩
+            · rw [hwi']; simp only [heq]; rw [hsw, ha, hends _ (by omega)]; exact congrArg init (hcu_v.trans (congrArg UScalar.val hc))
+            · rw [hwc']; simp only [heq]; rw [hsc, hct, hc]
+          · exact ⟨by rw [hwi', array_set_get_ne _ _ _ _ _ (by omega)]; exact (hhi t (by omega)).1,
+                   by rw [hwc', array_set_get_ne _ _ _ _ _ (by omega)]; exact (hhi t (by omega)).2⟩
+      · simp only [hlt, ↓reduceIte]; apply wp_ok; dsimp only
+        have hj9 : j.val = 9 := by have : ¬ (j.val < 9) := hlt; omega
+        exact ⟨hlo, fun t ht => hhi t (by omega)⟩
+    · exact ⟨Nat.zero_le _, hwi1, fun t ht => absurd ht (Nat.not_lt_zero t)⟩
+  step with hl1 as ⟨wi2, wc2, hwi2_4, hwi2_3⟩
+  have hl2 : verified_path.wots_wave12_loop2 ch_base b2 ends wi2 wc2 0#usize ⦃ q =>
+        (∀ i (hi : i < 6), let c := (b4.val[i]'(by have h : b4.val.length = 6 := b4.property; omega)).val
+          bytesToList (q.1.val[i]'(by have h : q.1.val.length = 22 := q.1.property; omega)) = init c ∧
+          u64ToUInt64 (q.2.val[i]'(by have h : q.2.val.length = 22 := q.2.property; omega)) =
+            UInt64.ofNat (BlincsSpec.tWotsChain l pos c 0)) ∧
+        (∀ j (hj : j < 9), let c := (b3.val[j]'(by have h : b3.val.length = 9 := b3.property; omega)).val
+          bytesToList (q.1.val[6 + j]'(by have h : q.1.val.length = 22 := q.1.property; omega)) = init c ∧
+          u64ToUInt64 (q.2.val[6 + j]'(by have h : q.2.val.length = 22 := q.2.property; omega)) =
+            UInt64.ofNat (BlincsSpec.tWotsChain l pos c 1)) ∧
+        (∀ k (hk : k < 7), let c := (b2.val[k]'(by have h : b2.val.length = 12 := b2.property; omega)).val
+          bytesToList (q.1.val[15 + k]'(by have h : q.1.val.length = 22 := q.1.property; omega)) = init c ∧
+          u64ToUInt64 (q.2.val[15 + k]'(by have h : q.2.val.length = 22 := q.2.property; omega)) =
+            UInt64.ofNat (BlincsSpec.tWotsChain l pos c 2)) ⦄ := by
+    unfold verified_path.wots_wave12_loop2
+    apply loop.spec_decr_nat
+      (inv := fun s => ∃ (hk : s.2.2.val ≤ 7),
+        (∀ i (hi : i < 6), let c := (b4.val[i]'(by have h : b4.val.length = 6 := b4.property; omega)).val
+          bytesToList (s.1.val[i]'(by have h : s.1.val.length = 22 := s.1.property; omega)) = init c ∧
+          u64ToUInt64 (s.2.1.val[i]'(by have h : s.2.1.val.length = 22 := s.2.1.property; omega)) =
+            UInt64.ofNat (BlincsSpec.tWotsChain l pos c 0)) ∧
+        (∀ j (hj : j < 9), let c := (b3.val[j]'(by have h : b3.val.length = 9 := b3.property; omega)).val
+          bytesToList (s.1.val[6 + j]'(by have h : s.1.val.length = 22 := s.1.property; omega)) = init c ∧
+          u64ToUInt64 (s.2.1.val[6 + j]'(by have h : s.2.1.val.length = 22 := s.2.1.property; omega)) =
+            UInt64.ofNat (BlincsSpec.tWotsChain l pos c 1)) ∧
+        (∀ t (ht : t < s.2.2.val), let c := (b2.val[t]'(by have h : b2.val.length = 12 := b2.property; omega)).val
+          bytesToList (s.1.val[15 + t]'(by have h : s.1.val.length = 22 := s.1.property; omega)) = init c ∧
+          u64ToUInt64 (s.2.1.val[15 + t]'(by have h : s.2.1.val.length = 22 := s.2.1.property; omega)) =
+            UInt64.ofNat (BlincsSpec.tWotsChain l pos c 2)))
+      (measure := fun s => 7 - s.2.2.val)
+    · intro ⟨wi, wc, k⟩ ⟨hk, h4, h3, h2⟩; dsimp only at hk h4 h3 h2; unfold verified_path.wots_wave12_loop2.body
+      by_cases hlt : k < 7#usize
+      · simp only [hlt, ↓reduceIte]; have hkv : k.val < 7 := hlt
+        step as ⟨c, hc⟩; step as ⟨cu, hcu⟩; have hcu_v : cu.val = c.val := by rw [hcu]; exact u8_cast_usize_val c
+        have hc_lt : c.val < 64 := by rw [hc]; exact hb2_lt k.val (by omega)
+        step as ⟨a, ha⟩; step as ⟨idx, hidx⟩; step as ⟨wi', hwi'⟩
+        step with rust_wots_ctr_spec ch_base c 2#u8 l pos hbase hc_lt (by decide) as ⟨ct, hct⟩
+        step as ⟨wc', hwc'⟩; step as ⟨k1, hk1⟩
+        refine ⟨⟨by omega, ?_, ?_, ?_⟩, by omega⟩
+        · intro i hi; exact ⟨by rw [hwi', array_set_get_ne _ _ _ _ _ (by omega)]; exact (h4 i hi).1,
+                             by rw [hwc', array_set_get_ne _ _ _ _ _ (by omega)]; exact (h4 i hi).2⟩
+        · intro j hj; exact ⟨by rw [hwi', array_set_get_ne _ _ _ _ _ (by omega)]; exact (h3 j hj).1,
+                             by rw [hwc', array_set_get_ne _ _ _ _ _ (by omega)]; exact (h3 j hj).2⟩
+        · intro t ht; by_cases htk : t = k.val
+          · subst htk
+            have heq : 15 + k.val = idx.val := by omega
+            have hsw := array_set_get_self wi idx a (by have h : (wi.set idx a).val.length = 22 := (wi.set idx a).property; omega)
+            have hsc := array_set_get_self wc idx ct (by have h : (wc.set idx ct).val.length = 22 := (wc.set idx ct).property; omega)
+            refine ⟨?_, ?_⟩
+            · rw [hwi']; simp only [heq]; rw [hsw, ha, hends _ (by omega)]; exact congrArg init (hcu_v.trans (congrArg UScalar.val hc))
+            · rw [hwc']; simp only [heq]; rw [hsc, hct, hc]
+          · exact ⟨by rw [hwi', array_set_get_ne _ _ _ _ _ (by omega)]; exact (h2 t (by omega)).1,
+                   by rw [hwc', array_set_get_ne _ _ _ _ _ (by omega)]; exact (h2 t (by omega)).2⟩
+      · simp only [hlt, ↓reduceIte]; apply wp_ok; dsimp only
+        have hk7 : k.val = 7 := by have : ¬ (k.val < 7) := hlt; omega
+        exact ⟨h4, h3, fun t ht => h2 t (by omega)⟩
+    · exact ⟨Nat.zero_le _, hwi2_4, hwi2_3, fun t ht => absurd ht (Nat.not_lt_zero t)⟩
+  step with hl2 as ⟨wi3, wc3, hwi3_4, hwi3_3, hwi3_2⟩
+  step with hB.thash16_in16_x22_spec p wi3 wc3 as ⟨w_b, hw_b⟩
+  apply hk w_b wc3
+  · intro i hi; rw [hw_b i (by omega), (hwi3_4 i hi).1, (hwi3_4 i hi).2]; exact wotsChainWalk_snoc (bytesToList p) l pos _ _ 0 0
+  · intro j hj; rw [hw_b (6 + j) (by omega), (hwi3_3 j hj).1, (hwi3_3 j hj).2]; exact wotsChainWalk_snoc (bytesToList p) l pos _ _ 1 0
+  · intro m hm; rw [hw_b (15 + m) (by omega), (hwi3_2 m hm).1, (hwi3_2 m hm).2]; exact wotsChainWalk_snoc (bytesToList p) l pos _ _ 2 0
+
+private theorem wots_wave12_step2a {α : Type _} (ch_base : Std.U64)
+    (l pos : Nat) (hbase : ch_base.val = BlincsSpec.tWotsChain l pos 0 0) (p_bytes : List UInt8)
+    (b4 : Array Std.U8 6#usize) (b3 : Array Std.U8 9#usize) (b2 : Array Std.U8 12#usize)
+    (ends : Array (Array Std.U8 16#usize) 64#usize)
+    (w_b : Array (Array Std.U8 16#usize) 22#usize) (wc3 : Array Std.U64 22#usize)
+    (init : Nat → List UInt8)
+    (hends : ∀ c (hc : c < 64), bytesToList (ends.val[c]'(by have h : ends.val.length = 64 := ends.property; omega)) = init c)
+    (hwb_2 : ∀ k (hk : k < 7), let c := (b2.val[k]'(by have h : b2.val.length = 12 := b2.property; omega)).val
+      bytesToList (w_b.val[15 + k]'(by have h : w_b.val.length = 22 := w_b.property; omega)) =
+        BlincsSpec.wotsChainWalk p_bytes l pos c (init c) 2 1)
+    (hb4_lt : ∀ i (hi : i < 6), (b4.val[i]'(by have h : b4.val.length = 6 := b4.property; omega)).val < 64)
+    (hb3_lt : ∀ j (hj : j < 9), (b3.val[j]'(by have h : b3.val.length = 9 := b3.property; omega)).val < 64)
+    (hb2_lt : ∀ k (hk : k < 12), (b2.val[k]'(by have h : b2.val.length = 12 := b2.property; omega)).val < 64)
+    (hnd_b2 : (b2.val.map u8Val).Nodup)
+    (k : Array Std.U64 22#usize → Array (Array Std.U8 16#usize) 64#usize → Result α) (Q : α → Prop)
+    (hk : ∀ wc5 ends1,
+        (∀ i (hi : i < 6), u64ToUInt64 (wc5.val[i]'(by have h : wc5.val.length = 22 := wc5.property; omega)) =
+          UInt64.ofNat (BlincsSpec.tWotsChain l pos (b4.val[i]'(by have h : b4.val.length = 6 := b4.property; omega)).val 1)) →
+        (∀ j (hj : j < 9), u64ToUInt64 (wc5.val[6 + j]'(by have h : wc5.val.length = 22 := wc5.property; omega)) =
+          UInt64.ofNat (BlincsSpec.tWotsChain l pos (b3.val[j]'(by have h : b3.val.length = 9 := b3.property; omega)).val 2)) →
+        (∀ m (hm : m < 7), let c := (b2.val[m]'(by have h : b2.val.length = 12 := b2.property; omega)).val
+          bytesToList (ends1.val[c]'(by have h : ends1.val.length = 64 := ends1.property; have := hb2_lt m (by omega); omega)) =
+            BlincsSpec.wotsChainWalk p_bytes l pos c (init c) 2 1) →
+        (∀ c (hc : c < 64), (∀ m (hm : m < 7), c ≠ (b2.val[m]'(by have h : b2.val.length = 12 := b2.property; omega)).val) →
+          bytesToList (ends1.val[c]'(by have h : ends1.val.length = 64 := ends1.property; omega)) = init c) →
+        k wc5 ends1 ⦃ Q ⦄) :
+    (do
+      let w_ctr4 ← verified_path.wots_wave12_loop3 ch_base b4 wc3 0#usize
+      let w_ctr5 ← verified_path.wots_wave12_loop4 ch_base b3 w_ctr4 0#usize
+      let ends1 ← verified_path.wots_wave12_loop5 b2 ends w_b 0#usize
+      k w_ctr5 ends1) ⦃ Q ⦄ := by
+  have hmax := usize_max_ge
+  have hl3 : verified_path.wots_wave12_loop3 ch_base b4 wc3 0#usize ⦃ wc4 =>
+        ∀ i (hi : i < 6), u64ToUInt64 (wc4.val[i]'(by have h : wc4.val.length = 22 := wc4.property; omega)) =
+          UInt64.ofNat (BlincsSpec.tWotsChain l pos (b4.val[i]'(by have h : b4.val.length = 6 := b4.property; omega)).val 1) ⦄ := by
+    unfold verified_path.wots_wave12_loop3
+    apply loop.spec_decr_nat
+      (inv := fun s => ∃ (hi : s.2.val ≤ 6), ∀ t (ht : t < s.2.val),
+        u64ToUInt64 (s.1.val[t]'(by have h : s.1.val.length = 22 := s.1.property; omega)) =
+          UInt64.ofNat (BlincsSpec.tWotsChain l pos (b4.val[t]'(by have h : b4.val.length = 6 := b4.property; omega)).val 1))
+      (measure := fun s => 6 - s.2.val)
+    · intro ⟨wc, i⟩ ⟨hi, hinv⟩; dsimp only at hi hinv; unfold verified_path.wots_wave12_loop3.body
+      by_cases hlt : i < 6#usize
+      · simp only [hlt, ↓reduceIte]; have hiv : i.val < 6 := hlt
+        step as ⟨c, hc⟩; step with rust_wots_ctr_spec ch_base c 1#u8 l pos hbase (by rw [hc]; exact hb4_lt i.val hiv) (by decide) as ⟨ct, hct⟩
+        step as ⟨wc', hwc'⟩; step as ⟨i1, hi1⟩
+        refine ⟨⟨by omega, ?_⟩, by omega⟩
+        intro t ht; by_cases hti : t = i.val
+        · subst hti; rw [hwc', array_set_get_self, hct, hc]
+        · rw [hwc', array_set_get_ne _ _ _ _ _ (by omega)]; exact hinv t (by omega)
+      · simp only [hlt, ↓reduceIte]; apply wp_ok; dsimp only
+        have hi6 : i.val = 6 := by have : ¬ (i.val < 6) := hlt; omega
+        exact fun t ht => hinv t (by omega)
+    · exact ⟨Nat.zero_le _, fun t ht => absurd ht (Nat.not_lt_zero t)⟩
+  step with hl3 as ⟨wc4, hwc4⟩
+  have hl4 : verified_path.wots_wave12_loop4 ch_base b3 wc4 0#usize ⦃ wc5 =>
+        (∀ i (hi : i < 6), u64ToUInt64 (wc5.val[i]'(by have h : wc5.val.length = 22 := wc5.property; omega)) =
+          UInt64.ofNat (BlincsSpec.tWotsChain l pos (b4.val[i]'(by have h : b4.val.length = 6 := b4.property; omega)).val 1)) ∧
+        (∀ j (hj : j < 9), u64ToUInt64 (wc5.val[6 + j]'(by have h : wc5.val.length = 22 := wc5.property; omega)) =
+          UInt64.ofNat (BlincsSpec.tWotsChain l pos (b3.val[j]'(by have h : b3.val.length = 9 := b3.property; omega)).val 2)) ⦄ := by
+    unfold verified_path.wots_wave12_loop4
+    apply loop.spec_decr_nat
+      (inv := fun s => ∃ (hj : s.2.val ≤ 9),
+        (∀ i (hi : i < 6), u64ToUInt64 (s.1.val[i]'(by have h : s.1.val.length = 22 := s.1.property; omega)) =
+          UInt64.ofNat (BlincsSpec.tWotsChain l pos (b4.val[i]'(by have h : b4.val.length = 6 := b4.property; omega)).val 1)) ∧
+        (∀ t (ht : t < s.2.val), u64ToUInt64 (s.1.val[6 + t]'(by have h : s.1.val.length = 22 := s.1.property; omega)) =
+          UInt64.ofNat (BlincsSpec.tWotsChain l pos (b3.val[t]'(by have h : b3.val.length = 9 := b3.property; omega)).val 2)))
+      (measure := fun s => 9 - s.2.val)
+    · intro ⟨wc, j⟩ ⟨hj, h4, h3⟩; dsimp only at hj h4 h3; unfold verified_path.wots_wave12_loop4.body
+      by_cases hlt : j < 9#usize
+      · simp only [hlt, ↓reduceIte]; have hjv : j.val < 9 := hlt
+        step as ⟨c, hc⟩; step with rust_wots_ctr_spec ch_base c 2#u8 l pos hbase (by rw [hc]; exact hb3_lt j.val hjv) (by decide) as ⟨ct, hct⟩
+        step as ⟨idx, hidx⟩; step as ⟨wc', hwc'⟩; step as ⟨j1, hj1⟩
+        refine ⟨⟨by omega, ?_, ?_⟩, by omega⟩
+        · intro i hi; rw [hwc', array_set_get_ne _ _ _ _ _ (by omega)]; exact h4 i hi
+        · intro t ht; by_cases htj : t = j.val
+          · subst htj; have heq : 6 + j.val = idx.val := by omega
+            have hsc := array_set_get_self wc idx ct (by have h : (wc.set idx ct).val.length = 22 := (wc.set idx ct).property; omega)
+            rw [hwc']; simp only [heq]; rw [hsc, hct, hc]
+          · rw [hwc', array_set_get_ne _ _ _ _ _ (by omega)]; exact h3 t (by omega)
+      · simp only [hlt, ↓reduceIte]; apply wp_ok; dsimp only
+        have hj9 : j.val = 9 := by have : ¬ (j.val < 9) := hlt; omega
+        exact ⟨h4, fun t ht => h3 t (by omega)⟩
+    · exact ⟨Nat.zero_le _, hwc4, fun t ht => absurd ht (Nat.not_lt_zero t)⟩
+  step with hl4 as ⟨wc5, hwc5_4, hwc5_3⟩
+  have hl5 : verified_path.wots_wave12_loop5 b2 ends w_b 0#usize ⦃ ends1 =>
+        (∀ k (hk : k < 7), let c := (b2.val[k]'(by have h : b2.val.length = 12 := b2.property; omega)).val
+          bytesToList (ends1.val[c]'(by have h : ends1.val.length = 64 := ends1.property; have := hb2_lt k (by omega); omega)) =
+            BlincsSpec.wotsChainWalk p_bytes l pos c (init c) 2 1) ∧
+        (∀ c (hc : c < 64), (∀ k (hk : k < 7), c ≠ (b2.val[k]'(by have h : b2.val.length = 12 := b2.property; omega)).val) →
+          bytesToList (ends1.val[c]'(by have h : ends1.val.length = 64 := ends1.property; omega)) = init c) ⦄ := by
+    unfold verified_path.wots_wave12_loop5
+    apply loop.spec_decr_nat
+      (inv := fun s => ∃ (hk : s.2.val ≤ 7),
+        (∀ t (ht : t < s.2.val), let c := (b2.val[t]'(by have h : b2.val.length = 12 := b2.property; omega)).val
+          bytesToList (s.1.val[c]'(by have h : s.1.val.length = 64 := s.1.property; have := hb2_lt t (by omega); omega)) =
+            BlincsSpec.wotsChainWalk p_bytes l pos c (init c) 2 1) ∧
+        (∀ c (hc : c < 64), (∀ t (ht : t < s.2.val), c ≠ (b2.val[t]'(by have h : b2.val.length = 12 := b2.property; omega)).val) →
+          bytesToList (s.1.val[c]'(by have h : s.1.val.length = 64 := s.1.property; omega)) = init c))
+      (measure := fun s => 7 - s.2.val)
+    · intro ⟨e, k⟩ ⟨hk, hdone, hpres⟩; dsimp only at hk hdone hpres; unfold verified_path.wots_wave12_loop5.body
+      by_cases hlt : k < 7#usize
+      · simp only [hlt, ↓reduceIte]; have hkv : k.val < 7 := hlt
+        step as ⟨idx, hidx⟩; step as ⟨a, ha⟩; step as ⟨c, hc⟩; step as ⟨cu, hcu⟩
+        have hcu_v : cu.val = c.val := by rw [hcu]; exact u8_cast_usize_val c
+        have hc_lt : c.val < 64 := by rw [hc]; exact hb2_lt k.val (by omega)
+        step as ⟨e1, he1⟩; step as ⟨k1, hk1⟩
+        refine ⟨⟨by omega, ?_, ?_⟩, by omega⟩
+        · intro t ht; by_cases htk : t = k.val
+          · subst htk
+            have hceq : (b2.val[k.val]'(by have h : b2.val.length = 12 := b2.property; omega)).val = cu.val := by
+              rw [hcu_v, hc]
+            have hidx_e : idx.val = 15 + k.val := by omega
+            rw [he1, array_set_get_eq e cu a _ hceq, ha, list_get_eq_of_idx w_b.val hidx_e]
+            exact hwb_2 k.val hkv
+          · have hne : cu.val ≠ (b2.val[t]'(by have h : b2.val.length = 12 := b2.property; omega)).val := by
+              rw [hcu_v, hc]; exact array_u8_nodup_ne b2 hnd_b2 k.val t (by have h : b2.val.length = 12 := b2.property; omega) (by have h : b2.val.length = 12 := b2.property; omega) (by omega)
+            rw [he1, array_set_get_ne _ _ _ _ _ hne]; exact hdone t (by omega)
+        · intro x hx hne_all
+          have hne : cu.val ≠ x := by rw [hcu_v, hc]; exact Ne.symm (hne_all k.val (by omega))
+          rw [he1, array_set_get_ne _ _ _ _ _ hne]; exact hpres x hx (fun t ht => hne_all t (by omega))
+      · simp only [hlt, ↓reduceIte]; apply wp_ok; dsimp only
+        have hk7 : k.val = 7 := by have : ¬ (k.val < 7) := hlt; omega
+        exact ⟨fun t ht => hdone t (by omega), fun x hx hne => hpres x hx (fun t ht => hne t (by omega))⟩
+    · exact ⟨Nat.zero_le _, fun t ht => absurd ht (Nat.not_lt_zero t), fun c hc _ => hends c hc⟩
+  step with hl5 as ⟨ends1, hends1_b2, hends1_pres⟩
+  exact hk wc5 ends1 hwc5_4 hwc5_3 hends1_b2 hends1_pres
+
+private theorem wots_wave12_step2b {α : Type _} (ch_base : Std.U64)
+    (l pos : Nat) (hbase : ch_base.val = BlincsSpec.tWotsChain l pos 0 0) (p_bytes : List UInt8)
+    (b4 : Array Std.U8 6#usize) (b3 : Array Std.U8 9#usize)
+    (b2 : Array Std.U8 12#usize) (b1 : Array Std.U8 14#usize)
+    (ends1 : Array (Array Std.U8 16#usize) 64#usize)
+    (w_b : Array (Array Std.U8 16#usize) 22#usize) (wc5 : Array Std.U64 22#usize)
+    (init : Nat → List UInt8)
+    (hwb_4 : ∀ i (hi : i < 6), let c := (b4.val[i]'(by have h : b4.val.length = 6 := b4.property; omega)).val
+      bytesToList (w_b.val[i]'(by have h : w_b.val.length = 22 := w_b.property; omega)) =
+        BlincsSpec.wotsChainWalk p_bytes l pos c (init c) 0 1)
+    (hwb_3 : ∀ j (hj : j < 9), let c := (b3.val[j]'(by have h : b3.val.length = 9 := b3.property; omega)).val
+      bytesToList (w_b.val[6 + j]'(by have h : w_b.val.length = 22 := w_b.property; omega)) =
+        BlincsSpec.wotsChainWalk p_bytes l pos c (init c) 1 1)
+    (hwc5_4 : ∀ i (hi : i < 6), u64ToUInt64 (wc5.val[i]'(by have h : wc5.val.length = 22 := wc5.property; omega)) =
+      UInt64.ofNat (BlincsSpec.tWotsChain l pos (b4.val[i]'(by have h : b4.val.length = 6 := b4.property; omega)).val 1))
+    (hwc5_3 : ∀ j (hj : j < 9), u64ToUInt64 (wc5.val[6 + j]'(by have h : wc5.val.length = 22 := wc5.property; omega)) =
+      UInt64.ofNat (BlincsSpec.tWotsChain l pos (b3.val[j]'(by have h : b3.val.length = 9 := b3.property; omega)).val 2))
+    (hb2_lt : ∀ k (hk : k < 12), (b2.val[k]'(by have h : b2.val.length = 12 := b2.property; omega)).val < 64)
+    (hb1_lt : ∀ n (hn : n < 14), (b1.val[n]'(by have h : b1.val.length = 14 := b1.property; omega)).val < 64)
+    (hends1_pres : ∀ c (hc : c < 64), (∀ k (hk : k < 7), c ≠ (b2.val[k]'(by have h : b2.val.length = 12 := b2.property; omega)).val) →
+      bytesToList (ends1.val[c]'(by have h : ends1.val.length = 64 := ends1.property; omega)) = init c)
+    (hnd_b2 : (b2.val.map u8Val).Nodup)
+    (hdisj_b2_b1 : ∀ x ∈ b2.val.map u8Val, x ∉ b1.val.map u8Val)
+    (k : Array Std.U64 22#usize → Array (Array Std.U8 16#usize) 22#usize → Result α) (Q : α → Prop)
+    (hk : ∀ wc7 wb2,
+        (∀ i (hi : i < 6), let c := (b4.val[i]'(by have h : b4.val.length = 6 := b4.property; omega)).val
+          bytesToList (wb2.val[i]'(by have h : wb2.val.length = 22 := wb2.property; omega)) =
+            BlincsSpec.wotsChainWalk p_bytes l pos c (init c) 0 1 ∧
+          u64ToUInt64 (wc7.val[i]'(by have h : wc7.val.length = 22 := wc7.property; omega)) =
+            UInt64.ofNat (BlincsSpec.tWotsChain l pos c 1)) →
+        (∀ j (hj : j < 9), let c := (b3.val[j]'(by have h : b3.val.length = 9 := b3.property; omega)).val
+          bytesToList (wb2.val[6 + j]'(by have h : wb2.val.length = 22 := wb2.property; omega)) =
+            BlincsSpec.wotsChainWalk p_bytes l pos c (init c) 1 1 ∧
+          u64ToUInt64 (wc7.val[6 + j]'(by have h : wc7.val.length = 22 := wc7.property; omega)) =
+            UInt64.ofNat (BlincsSpec.tWotsChain l pos c 2)) →
+        (∀ m (hm : m < 5), let c := (b2.val[7 + m]'(by have h : b2.val.length = 12 := b2.property; omega)).val
+          bytesToList (wb2.val[15 + m]'(by have h : wb2.val.length = 22 := wb2.property; omega)) = init c ∧
+          u64ToUInt64 (wc7.val[15 + m]'(by have h : wc7.val.length = 22 := wc7.property; omega)) =
+            UInt64.ofNat (BlincsSpec.tWotsChain l pos c 2)) →
+        (∀ n (hn : n < 2), let c := (b1.val[n]'(by have h : b1.val.length = 14 := b1.property; omega)).val
+          bytesToList (wb2.val[20 + n]'(by have h : wb2.val.length = 22 := wb2.property; omega)) = init c ∧
+          u64ToUInt64 (wc7.val[20 + n]'(by have h : wc7.val.length = 22 := wc7.property; omega)) =
+            UInt64.ofNat (BlincsSpec.tWotsChain l pos c 3)) →
+        k wc7 wb2 ⦃ Q ⦄) :
+    (do
+      let (w_ctr6, w_b1) ← verified_path.wots_wave12_loop6 ch_base b2 ends1 wc5 w_b 0#usize
+      let (w_ctr7, w_b2) ← verified_path.wots_wave12_loop7 ch_base b1 ends1 w_ctr6 w_b1 0#usize
+      k w_ctr7 w_b2) ⦃ Q ⦄ := by
+  have hmax := usize_max_ge
+  -- Loops 6 & 7: load b2[7..12] (step 2) into 15..20 and b1[0..2] (step 3) into 20..22
+  have hl6 : verified_path.wots_wave12_loop6 ch_base b2 ends1 wc5 w_b 0#usize ⦃ q =>
+        (∀ i (hi : i < 6), let c := (b4.val[i]'(by have h : b4.val.length = 6 := b4.property; omega)).val
+          bytesToList (q.2.val[i]'(by have h : q.2.val.length = 22 := q.2.property; omega)) =
+            BlincsSpec.wotsChainWalk p_bytes l pos c (init c) 0 1 ∧
+          u64ToUInt64 (q.1.val[i]'(by have h : q.1.val.length = 22 := q.1.property; omega)) =
+            UInt64.ofNat (BlincsSpec.tWotsChain l pos c 1)) ∧
+        (∀ j (hj : j < 9), let c := (b3.val[j]'(by have h : b3.val.length = 9 := b3.property; omega)).val
+          bytesToList (q.2.val[6 + j]'(by have h : q.2.val.length = 22 := q.2.property; omega)) =
+            BlincsSpec.wotsChainWalk p_bytes l pos c (init c) 1 1 ∧
+          u64ToUInt64 (q.1.val[6 + j]'(by have h : q.1.val.length = 22 := q.1.property; omega)) =
+            UInt64.ofNat (BlincsSpec.tWotsChain l pos c 2)) ∧
+        (∀ m (hm : m < 5), let c := (b2.val[7 + m]'(by have h : b2.val.length = 12 := b2.property; omega)).val
+          bytesToList (q.2.val[15 + m]'(by have h : q.2.val.length = 22 := q.2.property; omega)) = init c ∧
+          u64ToUInt64 (q.1.val[15 + m]'(by have h : q.1.val.length = 22 := q.1.property; omega)) =
+            UInt64.ofNat (BlincsSpec.tWotsChain l pos c 2)) ⦄ := by
+    unfold verified_path.wots_wave12_loop6
+    apply loop.spec_decr_nat
+      (inv := fun s => ∃ (hm : s.2.2.val ≤ 5),
+        (∀ i (hi : i < 6), let c := (b4.val[i]'(by have h : b4.val.length = 6 := b4.property; omega)).val
+          bytesToList (s.2.1.val[i]'(by have h : s.2.1.val.length = 22 := s.2.1.property; omega)) =
+            BlincsSpec.wotsChainWalk p_bytes l pos c (init c) 0 1 ∧
+          u64ToUInt64 (s.1.val[i]'(by have h : s.1.val.length = 22 := s.1.property; omega)) =
+            UInt64.ofNat (BlincsSpec.tWotsChain l pos c 1)) ∧
+        (∀ j (hj : j < 9), let c := (b3.val[j]'(by have h : b3.val.length = 9 := b3.property; omega)).val
+          bytesToList (s.2.1.val[6 + j]'(by have h : s.2.1.val.length = 22 := s.2.1.property; omega)) =
+            BlincsSpec.wotsChainWalk p_bytes l pos c (init c) 1 1 ∧
+          u64ToUInt64 (s.1.val[6 + j]'(by have h : s.1.val.length = 22 := s.1.property; omega)) =
+            UInt64.ofNat (BlincsSpec.tWotsChain l pos c 2)) ∧
+        (∀ t (ht : t < s.2.2.val), let c := (b2.val[7 + t]'(by have h : b2.val.length = 12 := b2.property; omega)).val
+          bytesToList (s.2.1.val[15 + t]'(by have h : s.2.1.val.length = 22 := s.2.1.property; omega)) = init c ∧
+          u64ToUInt64 (s.1.val[15 + t]'(by have h : s.1.val.length = 22 := s.1.property; omega)) =
+            UInt64.ofNat (BlincsSpec.tWotsChain l pos c 2)))
+      (measure := fun s => 5 - s.2.2.val)
+    · intro ⟨wc, wb, m⟩ ⟨hm, h4, h3, h2⟩; dsimp only at hm h4 h3 h2; unfold verified_path.wots_wave12_loop6.body
+      by_cases hlt : m < 5#usize
+      · simp only [hlt, ↓reduceIte]; have hmv : m.val < 5 := hlt
+        step as ⟨idx_b, hidx_b⟩; step as ⟨c, hc⟩; step as ⟨cu, hcu⟩
+        have hcu_v : cu.val = c.val := by rw [hcu]; exact u8_cast_usize_val c
+        have hc_lt : c.val < 64 := by rw [hc]; exact hb2_lt idx_b.val (by omega)
+        step as ⟨a, ha⟩; step as ⟨slot, hslot⟩; step as ⟨wb1, hwb1⟩
+        step as ⟨c2, hc2⟩
+        step with rust_wots_ctr_spec ch_base c2 2#u8 l pos hbase (by rw [hc2]; exact hb2_lt idx_b.val (by omega)) (by decide) as ⟨ct, hct⟩
+        step as ⟨wc1', hwc1'⟩; step as ⟨m1, hm1⟩
+        refine ⟨⟨by omega, ?_, ?_, ?_⟩, by omega⟩
+        · intro i hi; exact ⟨by rw [hwb1, array_set_get_ne _ _ _ _ _ (by omega)]; exact (h4 i hi).1,
+                             by rw [hwc1', array_set_get_ne _ _ _ _ _ (by omega)]; exact (h4 i hi).2⟩
+        · intro j hj; exact ⟨by rw [hwb1, array_set_get_ne _ _ _ _ _ (by omega)]; exact (h3 j hj).1,
+                             by rw [hwc1', array_set_get_ne _ _ _ _ _ (by omega)]; exact (h3 j hj).2⟩
+        · intro t ht; by_cases htm : t = m.val
+          · subst htm; have heq : 15 + m.val = slot.val := by omega
+            have hsb := array_set_get_self wb slot a (by have h : (wb.set slot a).val.length = 22 := (wb.set slot a).property; omega)
+            have hsc := array_set_get_self wc slot ct (by have h : (wc.set slot ct).val.length = 22 := (wc.set slot ct).property; omega)
+            have hne7 : ∀ k (hk : k < 7), cu.val ≠ (b2.val[k]'(by have h : b2.val.length = 12 := b2.property; omega)).val := by
+              intro k hk; rw [hcu_v, hc]
+              exact array_u8_nodup_ne b2 hnd_b2 idx_b.val k (by have h : b2.val.length = 12 := b2.property; omega) (by have h : b2.val.length = 12 := b2.property; omega) (by omega)
+            have hidx_e : idx_b.val = 7 + m.val := by omega
+            have hcu_b2 : cu.val = (b2.val[7 + m.val]'(by have h : b2.val.length = 12 := b2.property; omega)).val :=
+              hcu_v.trans (congrArg UScalar.val (hc.trans (list_get_eq_of_idx b2.val hidx_e _ _)))
+            have hc2_b2 : c2.val = (b2.val[7 + m.val]'(by have h : b2.val.length = 12 := b2.property; omega)).val :=
+              congrArg UScalar.val (hc2.trans (list_get_eq_of_idx b2.val hidx_e _ _))
+            refine ⟨?_, ?_⟩
+            · rw [hwb1, array_set_get_eq wb slot a _ heq, ha, hends1_pres _ (by omega) hne7]
+              exact congrArg init hcu_b2
+            · rw [hwc1', array_set_get_eq wc slot ct _ heq, hct, hc2_b2]
+          · exact ⟨by rw [hwb1, array_set_get_ne _ _ _ _ _ (by omega)]; exact (h2 t (by omega)).1,
+                   by rw [hwc1', array_set_get_ne _ _ _ _ _ (by omega)]; exact (h2 t (by omega)).2⟩
+      · simp only [hlt, ↓reduceIte]; apply wp_ok; dsimp only
+        have hm5 : m.val = 5 := by have : ¬ (m.val < 5) := hlt; omega
+        exact ⟨h4, h3, fun t ht => h2 t (by omega)⟩
+    · exact ⟨Nat.zero_le _, fun i hi => ⟨hwb_4 i hi, hwc5_4 i hi⟩,
+             fun j hj => ⟨hwb_3 j hj, hwc5_3 j hj⟩, fun t ht => absurd ht (Nat.not_lt_zero t)⟩
+  step with hl6 as ⟨wc6, wb1, hwb1_4, hwb1_3, hwb1_2⟩
+  have hl7 : verified_path.wots_wave12_loop7 ch_base b1 ends1 wc6 wb1 0#usize ⦃ q =>
+        (∀ i (hi : i < 6), let c := (b4.val[i]'(by have h : b4.val.length = 6 := b4.property; omega)).val
+          bytesToList (q.2.val[i]'(by have h : q.2.val.length = 22 := q.2.property; omega)) =
+            BlincsSpec.wotsChainWalk p_bytes l pos c (init c) 0 1 ∧
+          u64ToUInt64 (q.1.val[i]'(by have h : q.1.val.length = 22 := q.1.property; omega)) =
+            UInt64.ofNat (BlincsSpec.tWotsChain l pos c 1)) ∧
+        (∀ j (hj : j < 9), let c := (b3.val[j]'(by have h : b3.val.length = 9 := b3.property; omega)).val
+          bytesToList (q.2.val[6 + j]'(by have h : q.2.val.length = 22 := q.2.property; omega)) =
+            BlincsSpec.wotsChainWalk p_bytes l pos c (init c) 1 1 ∧
+          u64ToUInt64 (q.1.val[6 + j]'(by have h : q.1.val.length = 22 := q.1.property; omega)) =
+            UInt64.ofNat (BlincsSpec.tWotsChain l pos c 2)) ∧
+        (∀ m (hm : m < 5), let c := (b2.val[7 + m]'(by have h : b2.val.length = 12 := b2.property; omega)).val
+          bytesToList (q.2.val[15 + m]'(by have h : q.2.val.length = 22 := q.2.property; omega)) = init c ∧
+          u64ToUInt64 (q.1.val[15 + m]'(by have h : q.1.val.length = 22 := q.1.property; omega)) =
+            UInt64.ofNat (BlincsSpec.tWotsChain l pos c 2)) ∧
+        (∀ n (hn : n < 2), let c := (b1.val[n]'(by have h : b1.val.length = 14 := b1.property; omega)).val
+          bytesToList (q.2.val[20 + n]'(by have h : q.2.val.length = 22 := q.2.property; omega)) = init c ∧
+          u64ToUInt64 (q.1.val[20 + n]'(by have h : q.1.val.length = 22 := q.1.property; omega)) =
+            UInt64.ofNat (BlincsSpec.tWotsChain l pos c 3)) ⦄ := by
+    unfold verified_path.wots_wave12_loop7
+    apply loop.spec_decr_nat
+      (inv := fun s => ∃ (hn : s.2.2.val ≤ 2),
+        (∀ i (hi : i < 6), let c := (b4.val[i]'(by have h : b4.val.length = 6 := b4.property; omega)).val
+          bytesToList (s.2.1.val[i]'(by have h : s.2.1.val.length = 22 := s.2.1.property; omega)) =
+            BlincsSpec.wotsChainWalk p_bytes l pos c (init c) 0 1 ∧
+          u64ToUInt64 (s.1.val[i]'(by have h : s.1.val.length = 22 := s.1.property; omega)) =
+            UInt64.ofNat (BlincsSpec.tWotsChain l pos c 1)) ∧
+        (∀ j (hj : j < 9), let c := (b3.val[j]'(by have h : b3.val.length = 9 := b3.property; omega)).val
+          bytesToList (s.2.1.val[6 + j]'(by have h : s.2.1.val.length = 22 := s.2.1.property; omega)) =
+            BlincsSpec.wotsChainWalk p_bytes l pos c (init c) 1 1 ∧
+          u64ToUInt64 (s.1.val[6 + j]'(by have h : s.1.val.length = 22 := s.1.property; omega)) =
+            UInt64.ofNat (BlincsSpec.tWotsChain l pos c 2)) ∧
+        (∀ m (hm : m < 5), let c := (b2.val[7 + m]'(by have h : b2.val.length = 12 := b2.property; omega)).val
+          bytesToList (s.2.1.val[15 + m]'(by have h : s.2.1.val.length = 22 := s.2.1.property; omega)) = init c ∧
+          u64ToUInt64 (s.1.val[15 + m]'(by have h : s.1.val.length = 22 := s.1.property; omega)) =
+            UInt64.ofNat (BlincsSpec.tWotsChain l pos c 2)) ∧
+        (∀ t (ht : t < s.2.2.val), let c := (b1.val[t]'(by have h : b1.val.length = 14 := b1.property; omega)).val
+          bytesToList (s.2.1.val[20 + t]'(by have h : s.2.1.val.length = 22 := s.2.1.property; omega)) = init c ∧
+          u64ToUInt64 (s.1.val[20 + t]'(by have h : s.1.val.length = 22 := s.1.property; omega)) =
+            UInt64.ofNat (BlincsSpec.tWotsChain l pos c 3)))
+      (measure := fun s => 2 - s.2.2.val)
+    · intro ⟨wc, wb, n⟩ ⟨hn, h4, h3, h2, h1⟩; dsimp only at hn h4 h3 h2 h1; unfold verified_path.wots_wave12_loop7.body
+      by_cases hlt : n < 2#usize
+      · simp only [hlt, ↓reduceIte]; have hnv : n.val < 2 := hlt
+        step as ⟨c, hc⟩; step as ⟨cu, hcu⟩; have hcu_v : cu.val = c.val := by rw [hcu]; exact u8_cast_usize_val c
+        have hc_lt : c.val < 64 := by rw [hc]; exact hb1_lt n.val (by omega)
+        step as ⟨a, ha⟩; step as ⟨slot, hslot⟩; step as ⟨wb', hwb'⟩
+        step with rust_wots_ctr_spec ch_base c 3#u8 l pos hbase hc_lt (by decide) as ⟨ct, hct⟩
+        step as ⟨wc', hwc'⟩; step as ⟨n1, hn1⟩
+        refine ⟨⟨by omega, ?_, ?_, ?_, ?_⟩, by omega⟩
+        · intro i hi; exact ⟨by rw [hwb', array_set_get_ne _ _ _ _ _ (by omega)]; exact (h4 i hi).1,
+                             by rw [hwc', array_set_get_ne _ _ _ _ _ (by omega)]; exact (h4 i hi).2⟩
+        · intro j hj; exact ⟨by rw [hwb', array_set_get_ne _ _ _ _ _ (by omega)]; exact (h3 j hj).1,
+                             by rw [hwc', array_set_get_ne _ _ _ _ _ (by omega)]; exact (h3 j hj).2⟩
+        · intro m hm; exact ⟨by rw [hwb', array_set_get_ne _ _ _ _ _ (by omega)]; exact (h2 m hm).1,
+                             by rw [hwc', array_set_get_ne _ _ _ _ _ (by omega)]; exact (h2 m hm).2⟩
+        · intro t ht; by_cases htn : t = n.val
+          · subst htn; have heq : 20 + n.val = slot.val := by omega
+            have hsb := array_set_get_self wb slot a (by have h : (wb.set slot a).val.length = 22 := (wb.set slot a).property; omega)
+            have hsc := array_set_get_self wc slot ct (by have h : (wc.set slot ct).val.length = 22 := (wc.set slot ct).property; omega)
+            have hne7 : ∀ k (hk : k < 7), cu.val ≠ (b2.val[k]'(by have h : b2.val.length = 12 := b2.property; omega)).val := by
+              intro k hk heq'; rw [hcu_v, hc] at heq'
+              exact hdisj_b2_b1 _ (array_u8_mem_map b2 k (by have h : b2.val.length = 12 := b2.property; omega))
+                (heq' ▸ array_u8_mem_map b1 n.val (by have h : b1.val.length = 14 := b1.property; omega))
+            refine ⟨?_, ?_⟩
+            · rw [hwb']; simp only [heq]; rw [hsb, ha, hends1_pres _ (by omega) hne7]
+              exact congrArg init (hcu_v.trans (congrArg UScalar.val hc))
+            · rw [hwc']; simp only [heq]; rw [hsc, hct, hc]
+          · exact ⟨by rw [hwb', array_set_get_ne _ _ _ _ _ (by omega)]; exact (h1 t (by omega)).1,
+                   by rw [hwc', array_set_get_ne _ _ _ _ _ (by omega)]; exact (h1 t (by omega)).2⟩
+      · simp only [hlt, ↓reduceIte]; apply wp_ok; dsimp only
+        have hn2 : n.val = 2 := by have : ¬ (n.val < 2) := hlt; omega
+        exact ⟨h4, h3, h2, fun t ht => h1 t (by omega)⟩
+    · exact ⟨Nat.zero_le _, hwb1_4, hwb1_3, hwb1_2, fun t ht => absurd ht (Nat.not_lt_zero t)⟩
+  step with hl7 as ⟨wc7, wb2, h4, h3, h2, h1⟩
+  exact hk wc7 wb2 h4 h3 h2 h1
+
+private theorem wots_wave12_loop8_spec (p_bytes : List UInt8) (l pos : Nat)
+    (b2 : Array Std.U8 12#usize) (b1 : Array Std.U8 14#usize)
+    (ends2' : Array (Array Std.U8 16#usize) 64#usize) (w_a : Array (Array Std.U8 16#usize) 22#usize)
+    (init : Nat → List UInt8)
+    (hb2_lt : ∀ k (hk : k < 12), (b2.val[k]'(by have h : b2.val.length = 12 := b2.property; omega)).val < 64)
+    (hb1_lt : ∀ n (hn : n < 14), (b1.val[n]'(by have h : b1.val.length = 14 := b1.property; omega)).val < 64)
+    (hnd_b2 : (b2.val.map u8Val).Nodup)
+    (hdisj_b2_b1 : ∀ x ∈ b2.val.map u8Val, x ∉ b1.val.map u8Val)
+    (hwa_b2 : ∀ m (hm : m < 5), let c := (b2.val[7 + m]'(by have h : b2.val.length = 12 := b2.property; omega)).val
+      bytesToList (w_a.val[15 + m]'(by have h : w_a.val.length = 22 := w_a.property; omega)) =
+        BlincsSpec.wotsChainWalk p_bytes l pos c (init c) 2 1)
+    (he_b2 : ∀ k (hk : k < 7), let c := (b2.val[k]'(by have h : b2.val.length = 12 := b2.property; omega)).val
+      bytesToList (ends2'.val[c]'(by have h : ends2'.val.length = 64 := ends2'.property; have := hb2_lt k (by omega); omega)) =
+        BlincsSpec.wotsChainWalk p_bytes l pos c (init c) 2 1)
+    (he_b1 : ∀ n (hn : n < 2), let c := (b1.val[n]'(by have h : b1.val.length = 14 := b1.property; omega)).val
+      bytesToList (ends2'.val[c]'(by have h : ends2'.val.length = 64 := ends2'.property; have := hb1_lt n (by omega); omega)) =
+        BlincsSpec.wotsChainWalk p_bytes l pos c (init c) 3 1)
+    (he_pres : ∀ c (hc : c < 64), c ∉ b2.val.map u8Val →
+      c ≠ (b1.val[0]'(by have h : b1.val.length = 14 := b1.property; omega)).val →
+      c ≠ (b1.val[1]'(by have h : b1.val.length = 14 := b1.property; omega)).val →
+      bytesToList (ends2'.val[c]'(by have h : ends2'.val.length = 64 := ends2'.property; omega)) = init c) :
+    verified_path.wots_wave12_loop8 b2 ends2' w_a 0#usize ⦃ ends3 =>
+        (∀ k (hk : k < 12), let c := (b2.val[k]'(by have h : b2.val.length = 12 := b2.property; omega)).val
+          bytesToList (ends3.val[c]'(by have h : ends3.val.length = 64 := ends3.property; have := hb2_lt k hk; omega)) =
+            BlincsSpec.wotsChainWalk p_bytes l pos c (init c) 2 1) ∧
+        (∀ n (hn : n < 2), let c := (b1.val[n]'(by have h : b1.val.length = 14 := b1.property; omega)).val
+          bytesToList (ends3.val[c]'(by have h : ends3.val.length = 64 := ends3.property; have := hb1_lt n (by omega); omega)) =
+            BlincsSpec.wotsChainWalk p_bytes l pos c (init c) 3 1) ∧
+        (∀ c (hc : c < 64), c ∉ b2.val.map u8Val →
+          c ≠ (b1.val[0]'(by have h : b1.val.length = 14 := b1.property; omega)).val →
+          c ≠ (b1.val[1]'(by have h : b1.val.length = 14 := b1.property; omega)).val →
+          bytesToList (ends3.val[c]'(by have h : ends3.val.length = 64 := ends3.property; omega)) = init c) ⦄ := by
+  have hmax := usize_max_ge
+  unfold verified_path.wots_wave12_loop8
+  apply loop.spec_decr_nat
+    (inv := fun s => ∃ (hm : s.2.val ≤ 5),
+      (∀ k (hk : k < 7 + s.2.val), let c := (b2.val[k]'(by have h : b2.val.length = 12 := b2.property; omega)).val
+        bytesToList (s.1.val[c]'(by have h : s.1.val.length = 64 := s.1.property; have := hb2_lt k (by omega); omega)) =
+          BlincsSpec.wotsChainWalk p_bytes l pos c (init c) 2 1) ∧
+      (∀ n (hn : n < 2), let c := (b1.val[n]'(by have h : b1.val.length = 14 := b1.property; omega)).val
+        bytesToList (s.1.val[c]'(by have h : s.1.val.length = 64 := s.1.property; have := hb1_lt n (by omega); omega)) =
+          BlincsSpec.wotsChainWalk p_bytes l pos c (init c) 3 1) ∧
+      (∀ c (hc : c < 64), c ∉ b2.val.map u8Val →
+        c ≠ (b1.val[0]'(by have h : b1.val.length = 14 := b1.property; omega)).val →
+        c ≠ (b1.val[1]'(by have h : b1.val.length = 14 := b1.property; omega)).val →
+        bytesToList (s.1.val[c]'(by have h : s.1.val.length = 64 := s.1.property; omega)) = init c))
+    (measure := fun s => 5 - s.2.val)
+  · intro ⟨e, m⟩ ⟨hm, hb2_ok, hb1_ok, hpres⟩; dsimp only at hm hb2_ok hb1_ok hpres; unfold verified_path.wots_wave12_loop8.body
+    by_cases hlt : m < 5#usize
+    · simp only [hlt, ↓reduceIte]; have hmv : m.val < 5 := hlt
+      step as ⟨slot, hslot⟩; step as ⟨a, ha⟩; step as ⟨idx_b, hidx_b⟩; step as ⟨c, hc⟩; step as ⟨cu, hcu⟩
+      have hcu_v : cu.val = c.val := by rw [hcu]; exact u8_cast_usize_val c
+      have hc_lt : c.val < 64 := by rw [hc]; exact hb2_lt idx_b.val (by omega)
+      step as ⟨e1, he1⟩; step as ⟨m1, hm1⟩
+      refine ⟨⟨by omega, ?_, ?_, ?_⟩, by omega⟩
+      · intro k hk; by_cases hkeq : k = 7 + m.val
+        · subst hkeq
+          have hidx_e : idx_b.val = 7 + m.val := by omega
+          have hceq : (b2.val[7 + m.val]'(by have h : b2.val.length = 12 := b2.property; omega)).val = cu.val :=
+            (hcu_v.trans (congrArg UScalar.val (hc.trans (list_get_eq_of_idx b2.val hidx_e _ _)))).symm
+          have hslot_e : slot.val = 15 + m.val := by omega
+          rw [he1, array_set_get_eq e cu a _ hceq, ha, list_get_eq_of_idx w_a.val hslot_e]
+          exact hwa_b2 m.val hmv
+        · have hne : cu.val ≠ (b2.val[k]'(by have h : b2.val.length = 12 := b2.property; omega)).val := by
+            rw [hcu_v, hc]
+            exact array_u8_nodup_ne b2 hnd_b2 idx_b.val k (by have h : b2.val.length = 12 := b2.property; omega) (by have h : b2.val.length = 12 := b2.property; omega) (by omega)
+          rw [he1, array_set_get_ne _ _ _ _ _ hne]; exact hb2_ok k (by omega)
+      · intro n hn
+        have hne : cu.val ≠ (b1.val[n]'(by have h : b1.val.length = 14 := b1.property; omega)).val := by
+          intro heq; rw [hcu_v, hc] at heq
+          exact hdisj_b2_b1 _ (array_u8_mem_map b2 idx_b.val (by have h : b2.val.length = 12 := b2.property; omega))
+            (heq ▸ array_u8_mem_map b1 n (by have h : b1.val.length = 14 := b1.property; omega))
+        rw [he1, array_set_get_ne _ _ _ _ _ hne]; exact hb1_ok n hn
+      · intro x hx hx2 hxb0 hxb1
+        have hne : cu.val ≠ x := by
+          intro heq; rw [hcu_v, hc] at heq
+          exact hx2 (heq ▸ array_u8_mem_map b2 idx_b.val (by have h : b2.val.length = 12 := b2.property; omega))
+        rw [he1, array_set_get_ne _ _ _ _ _ hne]; exact hpres x hx hx2 hxb0 hxb1
+    · simp only [hlt, ↓reduceIte]; apply wp_ok; dsimp only
+      have hm5 : m.val = 5 := by have : ¬ (m.val < 5) := hlt; omega
+      exact ⟨fun k hk => hb2_ok k (by omega), hb1_ok, hpres⟩
+  · exact ⟨Nat.zero_le _, he_b2, he_b1, he_pres⟩
+
+private theorem wots_wave12_step2c {T : Type _} (B : blincs_verify_kernels.VerifyBackend T)
+    (hB : VerifyBackendSound B) (p : Array Std.U8 32#usize) (l pos : Nat)
+    (b4 : Array Std.U8 6#usize) (b3 : Array Std.U8 9#usize)
+    (b2 : Array Std.U8 12#usize) (b1 : Array Std.U8 14#usize)
+    (ends1 : Array (Array Std.U8 16#usize) 64#usize)
+    (wb2 : Array (Array Std.U8 16#usize) 22#usize) (wc7 : Array Std.U64 22#usize)
+    (init : Nat → List UInt8)
+    (hwb2_4 : ∀ i (hi : i < 6), let c := (b4.val[i]'(by have h : b4.val.length = 6 := b4.property; omega)).val
+      bytesToList (wb2.val[i]'(by have h : wb2.val.length = 22 := wb2.property; omega)) =
+        BlincsSpec.wotsChainWalk (bytesToList p) l pos c (init c) 0 1 ∧
+      u64ToUInt64 (wc7.val[i]'(by have h : wc7.val.length = 22 := wc7.property; omega)) =
+        UInt64.ofNat (BlincsSpec.tWotsChain l pos c 1))
+    (hwb2_3 : ∀ j (hj : j < 9), let c := (b3.val[j]'(by have h : b3.val.length = 9 := b3.property; omega)).val
+      bytesToList (wb2.val[6 + j]'(by have h : wb2.val.length = 22 := wb2.property; omega)) =
+        BlincsSpec.wotsChainWalk (bytesToList p) l pos c (init c) 1 1 ∧
+      u64ToUInt64 (wc7.val[6 + j]'(by have h : wc7.val.length = 22 := wc7.property; omega)) =
+        UInt64.ofNat (BlincsSpec.tWotsChain l pos c 2))
+    (hwb2_2 : ∀ m (hm : m < 5), let c := (b2.val[7 + m]'(by have h : b2.val.length = 12 := b2.property; omega)).val
+      bytesToList (wb2.val[15 + m]'(by have h : wb2.val.length = 22 := wb2.property; omega)) = init c ∧
+      u64ToUInt64 (wc7.val[15 + m]'(by have h : wc7.val.length = 22 := wc7.property; omega)) =
+        UInt64.ofNat (BlincsSpec.tWotsChain l pos c 2))
+    (hwb2_1 : ∀ n (hn : n < 2), let c := (b1.val[n]'(by have h : b1.val.length = 14 := b1.property; omega)).val
+      bytesToList (wb2.val[20 + n]'(by have h : wb2.val.length = 22 := wb2.property; omega)) = init c ∧
+      u64ToUInt64 (wc7.val[20 + n]'(by have h : wc7.val.length = 22 := wc7.property; omega)) =
+        UInt64.ofNat (BlincsSpec.tWotsChain l pos c 3))
+    (hb2_lt : ∀ k (hk : k < 12), (b2.val[k]'(by have h : b2.val.length = 12 := b2.property; omega)).val < 64)
+    (hb1_lt : ∀ n (hn : n < 14), (b1.val[n]'(by have h : b1.val.length = 14 := b1.property; omega)).val < 64)
+    (hends1_b2 : ∀ k (hk : k < 7), let c := (b2.val[k]'(by have h : b2.val.length = 12 := b2.property; omega)).val
+      bytesToList (ends1.val[c]'(by have h : ends1.val.length = 64 := ends1.property; have := hb2_lt k (by omega); omega)) =
+        BlincsSpec.wotsChainWalk (bytesToList p) l pos c (init c) 2 1)
+    (hends1_pres : ∀ c (hc : c < 64), (∀ k (hk : k < 7), c ≠ (b2.val[k]'(by have h : b2.val.length = 12 := b2.property; omega)).val) →
+      bytesToList (ends1.val[c]'(by have h : ends1.val.length = 64 := ends1.property; omega)) = init c)
+    (hnd_b2 : (b2.val.map u8Val).Nodup)
+    (hnd_b1 : (b1.val.map u8Val).Nodup)
+    (hdisj_b2_b1 : ∀ x ∈ b2.val.map u8Val, x ∉ b1.val.map u8Val) :
+    (do
+      let w_a ← B.thash16_in16_x22 p wb2 wc7
+      let a1 ← Array.index_usize w_a 20#usize
+      let i ← Array.index_usize b1 0#usize
+      let i1 ← lift (UScalar.cast .Usize i)
+      let ends2 ← Array.update ends1 i1 a1
+      let a2 ← Array.index_usize w_a 21#usize
+      let i2 ← Array.index_usize b1 1#usize
+      let i3 ← lift (UScalar.cast .Usize i2)
+      let a3 ← Array.update ends2 i3 a2
+      let ends3 ← verified_path.wots_wave12_loop8 b2 a3 w_a 0#usize
+      ok (ends3, w_a)) ⦃ r =>
+        let (ends3, w_a) := r
+        (∀ i (hi : i < 6), let c := (b4.val[i]'(by have h : b4.val.length = 6 := b4.property; omega)).val
+          bytesToList (w_a.val[i]'(by have h : w_a.val.length = 22 := w_a.property; omega)) =
+            BlincsSpec.wotsChainWalk (bytesToList p) l pos c (init c) 0 2) ∧
+        (∀ j (hj : j < 9), let c := (b3.val[j]'(by have h : b3.val.length = 9 := b3.property; omega)).val
+          bytesToList (w_a.val[6 + j]'(by have h : w_a.val.length = 22 := w_a.property; omega)) =
+            BlincsSpec.wotsChainWalk (bytesToList p) l pos c (init c) 1 2) ∧
+        (∀ k (hk : k < 12), let c := (b2.val[k]'(by have h : b2.val.length = 12 := b2.property; omega)).val
+          bytesToList (ends3.val[c]'(by have h : ends3.val.length = 64 := ends3.property; have := hb2_lt k hk; omega)) =
+            BlincsSpec.wotsChainWalk (bytesToList p) l pos c (init c) 2 1) ∧
+        (∀ n (hn : n < 2), let c := (b1.val[n]'(by have h : b1.val.length = 14 := b1.property; omega)).val
+          bytesToList (ends3.val[c]'(by have h : ends3.val.length = 64 := ends3.property; have := hb1_lt n (by omega); omega)) =
+            BlincsSpec.wotsChainWalk (bytesToList p) l pos c (init c) 3 1) ∧
+        (∀ c (hc : c < 64), c ∉ b2.val.map u8Val →
+          c ≠ (b1.val[0]'(by have h : b1.val.length = 14 := b1.property; omega)).val →
+          c ≠ (b1.val[1]'(by have h : b1.val.length = 14 := b1.property; omega)).val →
+          bytesToList (ends3.val[c]'(by have h : ends3.val.length = 64 := ends3.property; omega)) = init c) ⦄ := by
+  have hmax := usize_max_ge
+  step with hB.thash16_in16_x22_spec p wb2 wc7 as ⟨w_a, hw_a⟩
+  step as ⟨wa20, hwa20⟩; step as ⟨b1_0, hb1_0⟩; step as ⟨u1_0, hu1_0⟩
+  have hu1_0_v : u1_0.val = b1_0.val := by rw [hu1_0]; exact u8_cast_usize_val b1_0
+  have hb1_0_lt : b1_0.val < 64 := by rw [hb1_0]; exact hb1_lt 0 (by decide)
+  step as ⟨ends2, hends2⟩
+  step as ⟨wa21, hwa21⟩; step as ⟨b1_1, hb1_1⟩; step as ⟨u1_1, hu1_1⟩
+  have hu1_1_v : u1_1.val = b1_1.val := by rw [hu1_1]; exact u8_cast_usize_val b1_1
+  have hb1_1_lt : b1_1.val < 64 := by rw [hb1_1]; exact hb1_lt 1 (by decide)
+  step as ⟨ends2', hends2'⟩
+  have hwa_b2 : ∀ m (hm : m < 5), let c := (b2.val[7 + m]'(by have h : b2.val.length = 12 := b2.property; omega)).val
+      bytesToList (w_a.val[15 + m]'(by have h : w_a.val.length = 22 := w_a.property; omega)) =
+        BlincsSpec.wotsChainWalk (bytesToList p) l pos c (init c) 2 1 := by
+    intro m hm; rw [hw_a (15 + m) (by omega), (hwb2_2 m hm).1, (hwb2_2 m hm).2]
+    exact wotsChainWalk_snoc (bytesToList p) l pos _ _ 2 0
+  have he_b2 : ∀ k (hk : k < 7), let c := (b2.val[k]'(by have h : b2.val.length = 12 := b2.property; omega)).val
+      bytesToList (ends2'.val[c]'(by have h : ends2'.val.length = 64 := ends2'.property; have := hb2_lt k (by omega); omega)) =
+        BlincsSpec.wotsChainWalk (bytesToList p) l pos c (init c) 2 1 := by
+    intro k hk; dsimp only
+    have hne1 : u1_1.val ≠ (b2.val[k]'(by have h : b2.val.length = 12 := b2.property; omega)).val := by
+      intro heq; rw [hu1_1_v, hb1_1] at heq
+      exact hdisj_b2_b1 _ (array_u8_mem_map b2 k (by have h : b2.val.length = 12 := b2.property; omega))
+        (heq ▸ array_u8_mem_map b1 1 (by have h : b1.val.length = 14 := b1.property; omega))
+    have hne0 : u1_0.val ≠ (b2.val[k]'(by have h : b2.val.length = 12 := b2.property; omega)).val := by
+      intro heq; rw [hu1_0_v, hb1_0] at heq
+      exact hdisj_b2_b1 _ (array_u8_mem_map b2 k (by have h : b2.val.length = 12 := b2.property; omega))
+        (heq ▸ array_u8_mem_map b1 0 (by have h : b1.val.length = 14 := b1.property; omega))
+    rw [hends2', array_set_get_ne _ _ _ _ _ hne1, hends2, array_set_get_ne _ _ _ _ _ hne0]
+    exact hends1_b2 k hk
+  have he_b1 : ∀ n (hn : n < 2), let c := (b1.val[n]'(by have h : b1.val.length = 14 := b1.property; omega)).val
+      bytesToList (ends2'.val[c]'(by have h : ends2'.val.length = 64 := ends2'.property; have := hb1_lt n (by omega); omega)) =
+        BlincsSpec.wotsChainWalk (bytesToList p) l pos c (init c) 3 1 := by
+    intro n hn; dsimp only; rcases (show n = 0 ∨ n = 1 by omega) with rfl|rfl
+    · have hne10 : u1_1.val ≠ (b1.val[0]'(by have h : b1.val.length = 14 := b1.property; omega)).val := by
+        rw [hu1_1_v, hb1_1]
+        exact array_u8_nodup_ne b1 hnd_b1 1 0 (by have h : b1.val.length = 14 := b1.property; omega) (by have h : b1.val.length = 14 := b1.property; omega) (by decide)
+      have hceq : (b1.val[0]'(by have h : b1.val.length = 14 := b1.property; omega)).val = u1_0.val := by rw [hu1_0_v, hb1_0]
+      rw [hends2', array_set_get_ne _ _ _ _ _ hne10, hends2, array_set_get_eq ends1 u1_0 wa20 _ hceq,
+          hwa20, hw_a 20 (by decide), (hwb2_1 0 (by decide)).1, (hwb2_1 0 (by decide)).2]
+      exact wotsChainWalk_snoc (bytesToList p) l pos _ _ 3 0
+    · have hceq : (b1.val[1]'(by have h : b1.val.length = 14 := b1.property; omega)).val = u1_1.val := by rw [hu1_1_v, hb1_1]
+      rw [hends2', array_set_get_eq ends2 u1_1 wa21 _ hceq,
+          hwa21, hw_a 21 (by decide), (hwb2_1 1 (by decide)).1, (hwb2_1 1 (by decide)).2]
+      exact wotsChainWalk_snoc (bytesToList p) l pos _ _ 3 0
+  have he_pres : ∀ c (hc : c < 64), c ∉ b2.val.map u8Val →
+      c ≠ (b1.val[0]'(by have h : b1.val.length = 14 := b1.property; omega)).val →
+      c ≠ (b1.val[1]'(by have h : b1.val.length = 14 := b1.property; omega)).val →
+      bytesToList (ends2'.val[c]'(by have h : ends2'.val.length = 64 := ends2'.property; omega)) = init c := by
+    intro c hc hc2 hcb0 hcb1
+    rw [hends2', array_set_get_ne _ _ _ _ _ (by rw [hu1_1_v, hb1_1]; exact Ne.symm hcb1),
+        hends2, array_set_get_ne _ _ _ _ _ (by rw [hu1_0_v, hb1_0]; exact Ne.symm hcb0)]
+    exact hends1_pres c hc (fun k hk heq => hc2 (heq ▸ array_u8_mem_map b2 k (by have h : b2.val.length = 12 := b2.property; omega)))
+  step with wots_wave12_loop8_spec (bytesToList p) l pos b2 b1 ends2' w_a init hb2_lt hb1_lt hnd_b2 hdisj_b2_b1 hwa_b2 he_b2 he_b1 he_pres as ⟨ends3, h3_b2, h3_b1, h3_pres⟩
+  refine ⟨?_, ?_, h3_b2, h3_b1, h3_pres⟩
+  · intro i hi; rw [hw_a i (by omega), (hwb2_4 i hi).1, (hwb2_4 i hi).2]
+    exact wotsChainWalk_snoc (bytesToList p) l pos _ _ 0 1
+  · intro j hj; rw [hw_a (6 + j) (by omega), (hwb2_3 j hj).1, (hwb2_3 j hj).2]
+    exact wotsChainWalk_snoc (bytesToList p) l pos _ _ 1 1
+
+private theorem wots_wave12_spec {T : Type _} (B : blincs_verify_kernels.VerifyBackend T)
+    (hB : VerifyBackendSound B) (p : Array Std.U8 32#usize) (ch_base : Std.U64)
+    (l pos : Nat) (hbase : ch_base.val = BlincsSpec.tWotsChain l pos 0 0)
+    (b4 : Array Std.U8 6#usize) (b3 : Array Std.U8 9#usize)
+    (b2 : Array Std.U8 12#usize) (b1 : Array Std.U8 14#usize)
+    (ends : Array (Array Std.U8 16#usize) 64#usize) (init : Nat → List UInt8)
+    (hends : ∀ c (hc : c < 64), bytesToList (ends.val[c]'(by have h : ends.val.length = 64 := ends.property; omega)) = init c)
+    (hnodup : (b4.val.map u8Val ++ b3.val.map u8Val ++ b2.val.map u8Val ++ b1.val.map u8Val).Nodup)
+    (hlt64 : ∀ c ∈ b4.val.map u8Val ++ b3.val.map u8Val ++ b2.val.map u8Val ++ b1.val.map u8Val, c < 64) :
+    verified_path.wots_wave12 B p ch_base b4 b3 b2 b1 ends ⦃ r =>
+      let (ends3, w_a) := r
+      (∀ i (hi : i < 6), let c := (b4.val[i]'(by have h : b4.val.length = 6 := b4.property; omega)).val
+        bytesToList (w_a.val[i]'(by have h : w_a.val.length = 22 := w_a.property; omega)) =
+          BlincsSpec.wotsChainWalk (bytesToList p) l pos c (init c) 0 2) ∧
+      (∀ j (hj : j < 9), let c := (b3.val[j]'(by have h : b3.val.length = 9 := b3.property; omega)).val
+        bytesToList (w_a.val[6 + j]'(by have h : w_a.val.length = 22 := w_a.property; omega)) =
+          BlincsSpec.wotsChainWalk (bytesToList p) l pos c (init c) 1 2) ∧
+      (∀ k (hk : k < 12), let c := (b2.val[k]'(by have h : b2.val.length = 12 := b2.property; omega)).val
+        bytesToList (ends3.val[c]'(by have h : ends3.val.length = 64 := ends3.property; have := hlt64 c (mem_2of4 (array_u8_mem_map b2 k (by have h : b2.val.length = 12 := b2.property; omega))); omega)) =
+          BlincsSpec.wotsChainWalk (bytesToList p) l pos c (init c) 2 1) ∧
+      (∀ n (hn : n < 2), let c := (b1.val[n]'(by have h : b1.val.length = 14 := b1.property; omega)).val
+        bytesToList (ends3.val[c]'(by have h : ends3.val.length = 64 := ends3.property; have := hlt64 c (mem_1of4 (array_u8_mem_map b1 n (by have h : b1.val.length = 14 := b1.property; omega))); omega)) =
+          BlincsSpec.wotsChainWalk (bytesToList p) l pos c (init c) 3 1) ∧
+      (∀ c (hc : c < 64), c ∉ b2.val.map u8Val →
+        c ≠ (b1.val[0]'(by have h : b1.val.length = 14 := b1.property; omega)).val →
+        c ≠ (b1.val[1]'(by have h : b1.val.length = 14 := b1.property; omega)).val →
+        bytesToList (ends3.val[c]'(by have h : ends3.val.length = 64 := ends3.property; omega)) = init c) ⦄ := by
+  have hb4_lt : ∀ i (hi : i < 6), (b4.val[i]'(by have h : b4.val.length = 6 := b4.property; omega)).val < 64 :=
+    fun i hi => hlt64 _ (mem_4of4 (array_u8_mem_map b4 i (by have h : b4.val.length = 6 := b4.property; omega)))
+  have hb3_lt : ∀ j (hj : j < 9), (b3.val[j]'(by have h : b3.val.length = 9 := b3.property; omega)).val < 64 :=
+    fun j hj => hlt64 _ (mem_3of4 (array_u8_mem_map b3 j (by have h : b3.val.length = 9 := b3.property; omega)))
+  have hb2_lt : ∀ k (hk : k < 12), (b2.val[k]'(by have h : b2.val.length = 12 := b2.property; omega)).val < 64 :=
+    fun k hk => hlt64 _ (mem_2of4 (array_u8_mem_map b2 k (by have h : b2.val.length = 12 := b2.property; omega)))
+  have hb1_lt : ∀ n (hn : n < 14), (b1.val[n]'(by have h : b1.val.length = 14 := b1.property; omega)).val < 64 :=
+    fun n hn => hlt64 _ (mem_1of4 (array_u8_mem_map b1 n (by have h : b1.val.length = 14 := b1.property; omega)))
+  have hnd_b2 : (b2.val.map u8Val).Nodup := (List.nodup_append.mp (List.nodup_append.mp hnodup).1).2.1
+  have hnd_b1 : (b1.val.map u8Val).Nodup := (List.nodup_append.mp hnodup).2.1
+  have hdisj_b2_b1 : ∀ x ∈ b2.val.map u8Val, x ∉ b1.val.map u8Val := fun x hx2 hx1 =>
+    (List.nodup_append.mp hnodup).2.2 x (List.mem_append_right _ hx2) x hx1 rfl
+  unfold verified_path.wots_wave12
+  apply wots_wave12_gather_w1 B hB p ch_base l pos hbase b4 b3 b2 ends init hends hb4_lt hb3_lt hb2_lt
+  intro w_b wc3 hwb4 hwb3 hwb2
+  apply wots_wave12_step2a ch_base l pos hbase (bytesToList p) b4 b3 b2 ends w_b wc3 init hends hwb2 hb4_lt hb3_lt hb2_lt hnd_b2
+  intro wc5 ends1 hwc5_4 hwc5_3 he1_b2 he1_pres
+  apply wots_wave12_step2b ch_base l pos hbase (bytesToList p) b4 b3 b2 b1 ends1 w_b wc5 init hwb4 hwb3 hwc5_4 hwc5_3 hb2_lt hb1_lt he1_pres hnd_b2 hdisj_b2_b1
+  intro wc7 wb2 hwb2_4 hwb2_3 hwb2_2 hwb2_1
+  exact wots_wave12_step2c B hB p l pos b4 b3 b2 b1 ends1 wb2 wc7 init hwb2_4 hwb2_3 hwb2_2 hwb2_1 hb2_lt hb1_lt he1_b2 he1_pres hnd_b2 hnd_b1 hdisj_b2_b1
+
+private theorem wots_wave3_prep {T α : Type _} (B : blincs_verify_kernels.VerifyBackend T)
+    (hB : VerifyBackendSound B) (p : Array Std.U8 32#usize) (ch_base : Std.U64)
+    (l pos : Nat) (hbase : ch_base.val = BlincsSpec.tWotsChain l pos 0 0)
+    (b4 : Array Std.U8 6#usize) (b3 : Array Std.U8 9#usize) (b2 : Array Std.U8 12#usize)
+    (ends : Array (Array Std.U8 16#usize) 64#usize) (w_a : Array (Array Std.U8 16#usize) 22#usize)
+    (init : Nat → List UInt8)
+    (hb4_lt : ∀ i (hi : i < 6), (b4.val[i]'(by have h : b4.val.length = 6 := b4.property; omega)).val < 64)
+    (hb3_lt : ∀ j (hj : j < 9), (b3.val[j]'(by have h : b3.val.length = 9 := b3.property; omega)).val < 64)
+    (hb2_lt : ∀ k (hk : k < 12), (b2.val[k]'(by have h : b2.val.length = 12 := b2.property; omega)).val < 64)
+    (hwa_4 : ∀ i (hi : i < 6), let c := (b4.val[i]'(by have h : b4.val.length = 6 := b4.property; omega)).val
+      bytesToList (w_a.val[i]'(by have h : w_a.val.length = 22 := w_a.property; omega)) =
+        BlincsSpec.wotsChainWalk (bytesToList p) l pos c (init c) 0 2)
+    (hwa_3 : ∀ j (hj : j < 9), let c := (b3.val[j]'(by have h : b3.val.length = 9 := b3.property; omega)).val
+      bytesToList (w_a.val[6 + j]'(by have h : w_a.val.length = 22 := w_a.property; omega)) =
+        BlincsSpec.wotsChainWalk (bytesToList p) l pos c (init c) 1 2)
+    (he_2 : ∀ k (hk : k < 7), let c := (b2.val[k]'(by have h : b2.val.length = 12 := b2.property; omega)).val
+      bytesToList (ends.val[c]'(by have h : ends.val.length = 64 := ends.property; have := hb2_lt k (by omega); omega)) =
+        BlincsSpec.wotsChainWalk (bytesToList p) l pos c (init c) 2 1)
+    (k : Array (Array Std.U8 16#usize) 22#usize → Result α) (Q : α → Prop)
+    (hk : ∀ w_c,
+        (∀ i (hi : i < 6), let c := (b4.val[i]'(by have h : b4.val.length = 6 := b4.property; omega)).val
+          bytesToList (w_c.val[i]'(by have h : w_c.val.length = 22 := w_c.property; omega)) =
+            BlincsSpec.wotsChainWalk (bytesToList p) l pos c (init c) 0 3) →
+        (∀ j (hj : j < 9), let c := (b3.val[j]'(by have h : b3.val.length = 9 := b3.property; omega)).val
+          bytesToList (w_c.val[6 + j]'(by have h : w_c.val.length = 22 := w_c.property; omega)) =
+            BlincsSpec.wotsChainWalk (bytesToList p) l pos c (init c) 1 3) →
+        (∀ m (hm : m < 7), let c := (b2.val[m]'(by have h : b2.val.length = 12 := b2.property; omega)).val
+          bytesToList (w_c.val[15 + m]'(by have h : w_c.val.length = 22 := w_c.property; omega)) =
+            BlincsSpec.wotsChainWalk (bytesToList p) l pos c (init c) 2 2) →
+        k w_c ⦃ Q ⦄) :
+    (do
+      let w_ctr := Array.repeat 22#usize 0#u64
+      let w_ctr1 ← verified_path.wots_wave3_loop0 ch_base b4 w_ctr 0#usize
+      let w_ctr2 ← verified_path.wots_wave3_loop1 ch_base b3 w_ctr1 0#usize
+      let (w_a1, w_ctr3) ← verified_path.wots_wave3_loop2 ch_base b2 ends w_a w_ctr2 0#usize
+      let w_c ← B.thash16_in16_x22 p w_a1 w_ctr3
+      k w_c) ⦃ Q ⦄ := by
+  have hmax := usize_max_ge
+  have hl0 : verified_path.wots_wave3_loop0 ch_base b4 (Array.repeat 22#usize 0#u64) 0#usize ⦃ wc1 =>
+        ∀ i (hi : i < 6), u64ToUInt64 (wc1.val[i]'(by have h : wc1.val.length = 22 := wc1.property; omega)) =
+          UInt64.ofNat (BlincsSpec.tWotsChain l pos (b4.val[i]'(by have h : b4.val.length = 6 := b4.property; omega)).val 2) ⦄ := by
+    unfold verified_path.wots_wave3_loop0
+    apply loop.spec_decr_nat
+      (inv := fun s => ∃ (hi : s.2.val ≤ 6), ∀ t (ht : t < s.2.val),
+        u64ToUInt64 (s.1.val[t]'(by have h : s.1.val.length = 22 := s.1.property; omega)) =
+          UInt64.ofNat (BlincsSpec.tWotsChain l pos (b4.val[t]'(by have h : b4.val.length = 6 := b4.property; omega)).val 2))
+      (measure := fun s => 6 - s.2.val)
+    · intro ⟨wc, i⟩ ⟨hi, hinv⟩; dsimp only at hi hinv; unfold verified_path.wots_wave3_loop0.body
+      by_cases hlt : i < 6#usize
+      · simp only [hlt, ↓reduceIte]; have hiv : i.val < 6 := hlt
+        step as ⟨c, hc⟩; step with rust_wots_ctr_spec ch_base c 2#u8 l pos hbase (by rw [hc]; exact hb4_lt i.val hiv) (by decide) as ⟨ct, hct⟩
+        step as ⟨wc', hwc'⟩; step as ⟨i1, hi1⟩
+        refine ⟨⟨by omega, ?_⟩, by omega⟩
+        intro t ht; by_cases hti : t = i.val
+        · subst hti; rw [hwc', array_set_get_self, hct, hc]
+        · rw [hwc', array_set_get_ne _ _ _ _ _ (by omega)]; exact hinv t (by omega)
+      · simp only [hlt, ↓reduceIte]; apply wp_ok; dsimp only
+        have hi6 : i.val = 6 := by have : ¬ (i.val < 6) := hlt; omega
+        exact fun t ht => hinv t (by omega)
+    · exact ⟨Nat.zero_le _, fun t ht => absurd ht (Nat.not_lt_zero t)⟩
+  step with hl0 as ⟨wc1, hwc1⟩
+  have hl1 : verified_path.wots_wave3_loop1 ch_base b3 wc1 0#usize ⦃ wc2 =>
+        (∀ i (hi : i < 6), u64ToUInt64 (wc2.val[i]'(by have h : wc2.val.length = 22 := wc2.property; omega)) =
+          UInt64.ofNat (BlincsSpec.tWotsChain l pos (b4.val[i]'(by have h : b4.val.length = 6 := b4.property; omega)).val 2)) ∧
+        (∀ j (hj : j < 9), u64ToUInt64 (wc2.val[6 + j]'(by have h : wc2.val.length = 22 := wc2.property; omega)) =
+          UInt64.ofNat (BlincsSpec.tWotsChain l pos (b3.val[j]'(by have h : b3.val.length = 9 := b3.property; omega)).val 3)) ⦄ := by
+    unfold verified_path.wots_wave3_loop1
+    apply loop.spec_decr_nat
+      (inv := fun s => ∃ (hj : s.2.val ≤ 9),
+        (∀ i (hi : i < 6), u64ToUInt64 (s.1.val[i]'(by have h : s.1.val.length = 22 := s.1.property; omega)) =
+          UInt64.ofNat (BlincsSpec.tWotsChain l pos (b4.val[i]'(by have h : b4.val.length = 6 := b4.property; omega)).val 2)) ∧
+        (∀ t (ht : t < s.2.val), u64ToUInt64 (s.1.val[6 + t]'(by have h : s.1.val.length = 22 := s.1.property; omega)) =
+          UInt64.ofNat (BlincsSpec.tWotsChain l pos (b3.val[t]'(by have h : b3.val.length = 9 := b3.property; omega)).val 3)))
+      (measure := fun s => 9 - s.2.val)
+    · intro ⟨wc, j⟩ ⟨hj, h4, h3⟩; dsimp only at hj h4 h3; unfold verified_path.wots_wave3_loop1.body
+      by_cases hlt : j < 9#usize
+      · simp only [hlt, ↓reduceIte]; have hjv : j.val < 9 := hlt
+        step as ⟨c, hc⟩; step with rust_wots_ctr_spec ch_base c 3#u8 l pos hbase (by rw [hc]; exact hb3_lt j.val hjv) (by decide) as ⟨ct, hct⟩
+        step as ⟨idx, hidx⟩; step as ⟨wc', hwc'⟩; step as ⟨j1, hj1⟩
+        refine ⟨⟨by omega, ?_, ?_⟩, by omega⟩
+        · intro i hi; rw [hwc', array_set_get_ne _ _ _ _ _ (by omega)]; exact h4 i hi
+        · intro t ht; by_cases htj : t = j.val
+          · subst htj; have heq : 6 + j.val = idx.val := by omega
+            rw [hwc', array_set_get_eq wc idx ct _ heq, hct, hc]
+          · rw [hwc', array_set_get_ne _ _ _ _ _ (by omega)]; exact h3 t (by omega)
+      · simp only [hlt, ↓reduceIte]; apply wp_ok; dsimp only
+        have hj9 : j.val = 9 := by have : ¬ (j.val < 9) := hlt; omega
+        exact ⟨h4, fun t ht => h3 t (by omega)⟩
+    · exact ⟨Nat.zero_le _, hwc1, fun t ht => absurd ht (Nat.not_lt_zero t)⟩
+  step with hl1 as ⟨wc2, hwc2_4, hwc2_3⟩
+  have hl2 : verified_path.wots_wave3_loop2 ch_base b2 ends w_a wc2 0#usize ⦃ q =>
+        (∀ i (hi : i < 6), let c := (b4.val[i]'(by have h : b4.val.length = 6 := b4.property; omega)).val
+          bytesToList (q.1.val[i]'(by have h : q.1.val.length = 22 := q.1.property; omega)) =
+            BlincsSpec.wotsChainWalk (bytesToList p) l pos c (init c) 0 2 ∧
+          u64ToUInt64 (q.2.val[i]'(by have h : q.2.val.length = 22 := q.2.property; omega)) =
+            UInt64.ofNat (BlincsSpec.tWotsChain l pos c 2)) ∧
+        (∀ j (hj : j < 9), let c := (b3.val[j]'(by have h : b3.val.length = 9 := b3.property; omega)).val
+          bytesToList (q.1.val[6 + j]'(by have h : q.1.val.length = 22 := q.1.property; omega)) =
+            BlincsSpec.wotsChainWalk (bytesToList p) l pos c (init c) 1 2 ∧
+          u64ToUInt64 (q.2.val[6 + j]'(by have h : q.2.val.length = 22 := q.2.property; omega)) =
+            UInt64.ofNat (BlincsSpec.tWotsChain l pos c 3)) ∧
+        (∀ m (hm : m < 7), let c := (b2.val[m]'(by have h : b2.val.length = 12 := b2.property; omega)).val
+          bytesToList (q.1.val[15 + m]'(by have h : q.1.val.length = 22 := q.1.property; omega)) =
+            BlincsSpec.wotsChainWalk (bytesToList p) l pos c (init c) 2 1 ∧
+          u64ToUInt64 (q.2.val[15 + m]'(by have h : q.2.val.length = 22 := q.2.property; omega)) =
+            UInt64.ofNat (BlincsSpec.tWotsChain l pos c 3)) ⦄ := by
+    unfold verified_path.wots_wave3_loop2
+    apply loop.spec_decr_nat
+      (inv := fun s => ∃ (hm : s.2.2.val ≤ 7),
+        (∀ i (hi : i < 6), let c := (b4.val[i]'(by have h : b4.val.length = 6 := b4.property; omega)).val
+          bytesToList (s.1.val[i]'(by have h : s.1.val.length = 22 := s.1.property; omega)) =
+            BlincsSpec.wotsChainWalk (bytesToList p) l pos c (init c) 0 2 ∧
+          u64ToUInt64 (s.2.1.val[i]'(by have h : s.2.1.val.length = 22 := s.2.1.property; omega)) =
+            UInt64.ofNat (BlincsSpec.tWotsChain l pos c 2)) ∧
+        (∀ j (hj : j < 9), let c := (b3.val[j]'(by have h : b3.val.length = 9 := b3.property; omega)).val
+          bytesToList (s.1.val[6 + j]'(by have h : s.1.val.length = 22 := s.1.property; omega)) =
+            BlincsSpec.wotsChainWalk (bytesToList p) l pos c (init c) 1 2 ∧
+          u64ToUInt64 (s.2.1.val[6 + j]'(by have h : s.2.1.val.length = 22 := s.2.1.property; omega)) =
+            UInt64.ofNat (BlincsSpec.tWotsChain l pos c 3)) ∧
+        (∀ t (ht : t < s.2.2.val), let c := (b2.val[t]'(by have h : b2.val.length = 12 := b2.property; omega)).val
+          bytesToList (s.1.val[15 + t]'(by have h : s.1.val.length = 22 := s.1.property; omega)) =
+            BlincsSpec.wotsChainWalk (bytesToList p) l pos c (init c) 2 1 ∧
+          u64ToUInt64 (s.2.1.val[15 + t]'(by have h : s.2.1.val.length = 22 := s.2.1.property; omega)) =
+            UInt64.ofNat (BlincsSpec.tWotsChain l pos c 3)))
+      (measure := fun s => 7 - s.2.2.val)
+    · intro ⟨wa, wc, m⟩ ⟨hm, h4, h3, h2⟩; dsimp only at hm h4 h3 h2; unfold verified_path.wots_wave3_loop2.body
+      by_cases hlt : m < 7#usize
+      · simp only [hlt, ↓reduceIte]; have hmv : m.val < 7 := hlt
+        step as ⟨c, hc⟩; step as ⟨cu, hcu⟩; have hcu_v : cu.val = c.val := by rw [hcu]; exact u8_cast_usize_val c
+        have hc_lt : c.val < 64 := by rw [hc]; exact hb2_lt m.val (by omega)
+        step as ⟨a, ha⟩; step as ⟨slot, hslot⟩; step as ⟨wa1, hwa1⟩
+        step with rust_wots_ctr_spec ch_base c 3#u8 l pos hbase hc_lt (by decide) as ⟨ct, hct⟩
+        step as ⟨wc1', hwc1'⟩; step as ⟨m1, hm1⟩
+        refine ⟨⟨by omega, ?_, ?_, ?_⟩, by omega⟩
+        · intro i hi; exact ⟨by rw [hwa1, array_set_get_ne _ _ _ _ _ (by omega)]; exact (h4 i hi).1,
+                             by rw [hwc1', array_set_get_ne _ _ _ _ _ (by omega)]; exact (h4 i hi).2⟩
+        · intro j hj; exact ⟨by rw [hwa1, array_set_get_ne _ _ _ _ _ (by omega)]; exact (h3 j hj).1,
+                             by rw [hwc1', array_set_get_ne _ _ _ _ _ (by omega)]; exact (h3 j hj).2⟩
+        · intro t ht; by_cases htm : t = m.val
+          · subst htm; have heq : 15 + m.val = slot.val := by omega
+            have hcu_e : cu.val = (b2.val[m.val]'(by have h : b2.val.length = 12 := b2.property; omega)).val :=
+              hcu_v.trans (congrArg UScalar.val hc)
+            refine ⟨?_, ?_⟩
+            · rw [hwa1, array_set_get_eq wa slot a _ heq, ha, list_get_eq_of_idx ends.val hcu_e]
+              exact he_2 m.val hmv
+            · rw [hwc1', array_set_get_eq wc slot ct _ heq, hct, hc]
+          · exact ⟨by rw [hwa1, array_set_get_ne _ _ _ _ _ (by omega)]; exact (h2 t (by omega)).1,
+                   by rw [hwc1', array_set_get_ne _ _ _ _ _ (by omega)]; exact (h2 t (by omega)).2⟩
+      · simp only [hlt, ↓reduceIte]; apply wp_ok; dsimp only
+        have hm7 : m.val = 7 := by have : ¬ (m.val < 7) := hlt; omega
+        exact ⟨h4, h3, fun t ht => h2 t (by omega)⟩
+    · exact ⟨Nat.zero_le _, fun i hi => ⟨hwa_4 i hi, hwc2_4 i hi⟩,
+             fun j hj => ⟨hwa_3 j hj, hwc2_3 j hj⟩, fun t ht => absurd ht (Nat.not_lt_zero t)⟩
+  step with hl2 as ⟨wa1, wc3, hwa1_4, hwa1_3, hwa1_2⟩
+  step with hB.thash16_in16_x22_spec p wa1 wc3 as ⟨w_c, hw_c⟩
+  apply hk w_c
+  · intro i hi; rw [hw_c i (by omega), (hwa1_4 i hi).1, (hwa1_4 i hi).2]; exact wotsChainWalk_snoc (bytesToList p) l pos _ _ 0 2
+  · intro j hj; rw [hw_c (6 + j) (by omega), (hwa1_3 j hj).1, (hwa1_3 j hj).2]; exact wotsChainWalk_snoc (bytesToList p) l pos _ _ 1 2
+  · intro m hm; rw [hw_c (15 + m) (by omega), (hwa1_2 m hm).1, (hwa1_2 m hm).2]; exact wotsChainWalk_snoc (bytesToList p) l pos _ _ 2 1
+
+private theorem wots_wave3_loop3_spec (b3 : Array Std.U8 9#usize)
+    (ends : Array (Array Std.U8 16#usize) 64#usize) (w_c : Array (Array Std.U8 16#usize) 22#usize)
+    (hb3_lt : ∀ (j : Nat) (hj : j < 9), (b3.val[j]'(by have h : b3.val.length = 9 := b3.property; omega)).val < 64)
+    (hnd_b3 : (b3.val.map u8Val).Nodup) :
+    verified_path.wots_wave3_loop3 b3 ends w_c 0#usize ⦃ ends1 =>
+      (∀ (j : Nat) (hj : j < 9),
+        ends1.val[(b3.val[j]'(by have h : b3.val.length = 9 := b3.property; omega)).val]'(by have h : ends1.val.length = 64 := ends1.property; have := hb3_lt j hj; omega) =
+          w_c.val[6 + j]'(by have h : w_c.val.length = 22 := w_c.property; omega)) ∧
+      (∀ (c : Nat) (hc : c < 64), c ∉ b3.val.map u8Val →
+        ends1.val[c]'(by have h : ends1.val.length = 64 := ends1.property; omega) =
+          ends.val[c]'(by have h : ends.val.length = 64 := ends.property; omega)) ⦄ := by
+  have hmax := usize_max_ge
+  unfold verified_path.wots_wave3_loop3
+  apply loop.spec_decr_nat
+    (inv := fun s => ∃ (hj : s.2.val ≤ 9),
+      (∀ t (ht : t < s.2.val),
+        s.1.val[(b3.val[t]'(by have h : b3.val.length = 9 := b3.property; omega)).val]'(by have h : s.1.val.length = 64 := s.1.property; have := hb3_lt t (by omega); omega) =
+          w_c.val[6 + t]'(by have h : w_c.val.length = 22 := w_c.property; omega)) ∧
+      (∀ c (hc : c < 64), c ∉ b3.val.map u8Val →
+        s.1.val[c]'(by have h : s.1.val.length = 64 := s.1.property; omega) =
+          ends.val[c]'(by have h : ends.val.length = 64 := ends.property; omega)))
+    (measure := fun s => 9 - s.2.val)
+  · intro ⟨e, j⟩ ⟨hj, hdone, hpres⟩; dsimp only at hj hdone hpres; unfold verified_path.wots_wave3_loop3.body
+    by_cases hlt : j < 9#usize
+    · simp only [hlt, ↓reduceIte]; have hjv : j.val < 9 := hlt
+      step as ⟨idx, hidx⟩; step as ⟨a, ha⟩; step as ⟨c, hc⟩; step as ⟨cu, hcu⟩
+      have hcu_v : cu.val = c.val := by rw [hcu]; exact u8_cast_usize_val c
+      have hc_lt : c.val < 64 := by rw [hc]; exact hb3_lt j.val hjv
+      step as ⟨e1, he1⟩; step as ⟨j1, hj1⟩
+      refine ⟨⟨by omega, ?_, ?_⟩, by omega⟩
+      · intro t ht; by_cases htj : t = j.val
+        · subst htj
+          have hceq : (b3.val[j.val]'(by have h : b3.val.length = 9 := b3.property; omega)).val = cu.val := by rw [hcu_v, hc]
+          have hidx_e : idx.val = 6 + j.val := by omega
+          rw [he1, array_set_get_eq e cu a _ hceq, ha, list_get_eq_of_idx w_c.val hidx_e _ (by have h : w_c.val.length = 22 := w_c.property; omega)]
+        · have hne : cu.val ≠ (b3.val[t]'(by have h : b3.val.length = 9 := b3.property; omega)).val := by
+            rw [hcu_v, hc]; exact array_u8_nodup_ne b3 hnd_b3 j.val t (by have h : b3.val.length = 9 := b3.property; omega) (by have h : b3.val.length = 9 := b3.property; omega) (by omega)
+          rw [he1, array_set_get_ne _ _ _ _ _ hne]; exact hdone t (by omega)
+      · intro x hx hx3
+        have hne : cu.val ≠ x := by intro heq; rw [hcu_v, hc] at heq; exact hx3 (heq ▸ array_u8_mem_map b3 j.val (by have h : b3.val.length = 9 := b3.property; omega))
+        rw [he1, array_set_get_ne _ _ _ _ _ hne]; exact hpres x hx hx3
+    · simp only [hlt, ↓reduceIte]; apply wp_ok; dsimp only
+      have hj9 : j.val = 9 := by have : ¬ (j.val < 9) := hlt; omega
+      exact ⟨fun t ht => hdone t (by omega), hpres⟩
+  · exact ⟨Nat.zero_le _, fun t ht => absurd ht (Nat.not_lt_zero t), fun _ _ _ => rfl⟩
+
+private theorem wots_wave3_loop4_spec (b2 : Array Std.U8 12#usize)
+    (ends1 : Array (Array Std.U8 16#usize) 64#usize) (w_c : Array (Array Std.U8 16#usize) 22#usize)
+    (hb2_lt : ∀ (k : Nat) (hk : k < 12), (b2.val[k]'(by have h : b2.val.length = 12 := b2.property; omega)).val < 64)
+    (hnd_b2 : (b2.val.map u8Val).Nodup) :
+    verified_path.wots_wave3_loop4 b2 ends1 w_c 0#usize ⦃ ends2 =>
+      (∀ (k : Nat) (hk : k < 7),
+        ends2.val[(b2.val[k]'(by have h : b2.val.length = 12 := b2.property; omega)).val]'(by have h : ends2.val.length = 64 := ends2.property; have := hb2_lt k (by omega); omega) =
+          w_c.val[15 + k]'(by have h : w_c.val.length = 22 := w_c.property; omega)) ∧
+      (∀ (c : Nat) (hc : c < 64), (∀ (k : Nat) (hk : k < 7), c ≠ (b2.val[k]'(by have h : b2.val.length = 12 := b2.property; omega)).val) →
+        ends2.val[c]'(by have h : ends2.val.length = 64 := ends2.property; omega) =
+          ends1.val[c]'(by have h : ends1.val.length = 64 := ends1.property; omega)) ⦄ := by
+  have hmax := usize_max_ge
+  unfold verified_path.wots_wave3_loop4
+  apply loop.spec_decr_nat
+    (inv := fun s => ∃ (hk : s.2.val ≤ 7),
+      (∀ t (ht : t < s.2.val),
+        s.1.val[(b2.val[t]'(by have h : b2.val.length = 12 := b2.property; omega)).val]'(by have h : s.1.val.length = 64 := s.1.property; have := hb2_lt t (by omega); omega) =
+          w_c.val[15 + t]'(by have h : w_c.val.length = 22 := w_c.property; omega)) ∧
+      (∀ c (hc : c < 64), (∀ t (ht : t < s.2.val), c ≠ (b2.val[t]'(by have h : b2.val.length = 12 := b2.property; omega)).val) →
+        s.1.val[c]'(by have h : s.1.val.length = 64 := s.1.property; omega) =
+          ends1.val[c]'(by have h : ends1.val.length = 64 := ends1.property; omega)))
+    (measure := fun s => 7 - s.2.val)
+  · intro ⟨e, k⟩ ⟨hk, hdone, hpres⟩; dsimp only at hk hdone hpres; unfold verified_path.wots_wave3_loop4.body
+    by_cases hlt : k < 7#usize
+    · simp only [hlt, ↓reduceIte]; have hkv : k.val < 7 := hlt
+      step as ⟨idx, hidx⟩; step as ⟨a, ha⟩; step as ⟨c, hc⟩; step as ⟨cu, hcu⟩
+      have hcu_v : cu.val = c.val := by rw [hcu]; exact u8_cast_usize_val c
+      have hc_lt : c.val < 64 := by rw [hc]; exact hb2_lt k.val (by omega)
+      step as ⟨e1, he1⟩; step as ⟨k1, hk1⟩
+      refine ⟨⟨by omega, ?_, ?_⟩, by omega⟩
+      · intro t ht; by_cases htk : t = k.val
+        · subst htk
+          have hceq : (b2.val[k.val]'(by have h : b2.val.length = 12 := b2.property; omega)).val = cu.val := by rw [hcu_v, hc]
+          have hidx_e : idx.val = 15 + k.val := by omega
+          rw [he1, array_set_get_eq e cu a _ hceq, ha, list_get_eq_of_idx w_c.val hidx_e _ (by have h : w_c.val.length = 22 := w_c.property; omega)]
+        · have hne : cu.val ≠ (b2.val[t]'(by have h : b2.val.length = 12 := b2.property; omega)).val := by
+            rw [hcu_v, hc]; exact array_u8_nodup_ne b2 hnd_b2 k.val t (by have h : b2.val.length = 12 := b2.property; omega) (by have h : b2.val.length = 12 := b2.property; omega) (by omega)
+          rw [he1, array_set_get_ne _ _ _ _ _ hne]; exact hdone t (by omega)
+      · intro x hx hne_all
+        have hne : cu.val ≠ x := by rw [hcu_v, hc]; exact Ne.symm (hne_all k.val (by omega))
+        rw [he1, array_set_get_ne _ _ _ _ _ hne]; exact hpres x hx (fun t ht => hne_all t (by omega))
+    · simp only [hlt, ↓reduceIte]; apply wp_ok; dsimp only
+      have hk7 : k.val = 7 := by have : ¬ (k.val < 7) := hlt; omega
+      exact ⟨fun t ht => hdone t (by omega), fun x hx hne => hpres x hx (fun t ht => hne t (by omega))⟩
+  · exact ⟨Nat.zero_le _, fun t ht => absurd ht (Nat.not_lt_zero t), fun _ _ _ => rfl⟩
+
+private theorem wots_wave3_spec {T : Type _} (B : blincs_verify_kernels.VerifyBackend T)
+    (hB : VerifyBackendSound B) (p : Array Std.U8 32#usize) (ch_base : Std.U64)
+    (l pos : Nat) (hbase : ch_base.val = BlincsSpec.tWotsChain l pos 0 0)
+    (b4 : Array Std.U8 6#usize) (b3 : Array Std.U8 9#usize)
+    (b2 : Array Std.U8 12#usize) (b1 : Array Std.U8 14#usize)
+    (ends : Array (Array Std.U8 16#usize) 64#usize) (w_a : Array (Array Std.U8 16#usize) 22#usize)
+    (init : Nat → List UInt8)
+    (hnodup : (b4.val.map u8Val ++ b3.val.map u8Val ++ b2.val.map u8Val ++ b1.val.map u8Val).Nodup)
+    (hlt64 : ∀ c ∈ b4.val.map u8Val ++ b3.val.map u8Val ++ b2.val.map u8Val ++ b1.val.map u8Val, c < 64)
+    (hwa_4 : ∀ i (hi : i < 6), let c := (b4.val[i]'(by have h : b4.val.length = 6 := b4.property; omega)).val
+      bytesToList (w_a.val[i]'(by have h : w_a.val.length = 22 := w_a.property; omega)) =
+        BlincsSpec.wotsChainWalk (bytesToList p) l pos c (init c) 0 2)
+    (hwa_3 : ∀ j (hj : j < 9), let c := (b3.val[j]'(by have h : b3.val.length = 9 := b3.property; omega)).val
+      bytesToList (w_a.val[6 + j]'(by have h : w_a.val.length = 22 := w_a.property; omega)) =
+        BlincsSpec.wotsChainWalk (bytesToList p) l pos c (init c) 1 2)
+    (he_2 : ∀ k (hk : k < 12), let c := (b2.val[k]'(by have h : b2.val.length = 12 := b2.property; omega)).val
+      bytesToList (ends.val[c]'(by have h : ends.val.length = 64 := ends.property; have := hlt64 c (mem_2of4 (array_u8_mem_map b2 k (by have h : b2.val.length = 12 := b2.property; omega))); omega)) =
+        BlincsSpec.wotsChainWalk (bytesToList p) l pos c (init c) 2 1)
+    (he_1 : ∀ n (hn : n < 2), let c := (b1.val[n]'(by have h : b1.val.length = 14 := b1.property; omega)).val
+      bytesToList (ends.val[c]'(by have h : ends.val.length = 64 := ends.property; have := hlt64 c (mem_1of4 (array_u8_mem_map b1 n (by have h : b1.val.length = 14 := b1.property; omega))); omega)) =
+        BlincsSpec.wotsChainWalk (bytesToList p) l pos c (init c) 3 1)
+    (he_pres : ∀ c (hc : c < 64), c ∉ b2.val.map u8Val →
+      c ≠ (b1.val[0]'(by have h : b1.val.length = 14 := b1.property; omega)).val →
+      c ≠ (b1.val[1]'(by have h : b1.val.length = 14 := b1.property; omega)).val →
+      bytesToList (ends.val[c]'(by have h : ends.val.length = 64 := ends.property; omega)) = init c) :
+    verified_path.wots_wave3 B p ch_base b4 b3 b2 ends w_a ⦃ r =>
+      let (ends2, w_c) := r
+      (∀ i (hi : i < 6), let c := (b4.val[i]'(by have h : b4.val.length = 6 := b4.property; omega)).val
+        bytesToList (w_c.val[i]'(by have h : w_c.val.length = 22 := w_c.property; omega)) =
+          BlincsSpec.wotsChainWalk (bytesToList p) l pos c (init c) 0 3) ∧
+      (∀ j (hj : j < 9), let c := (b3.val[j]'(by have h : b3.val.length = 9 := b3.property; omega)).val
+        bytesToList (ends2.val[c]'(by have h : ends2.val.length = 64 := ends2.property; have := hlt64 c (mem_3of4 (array_u8_mem_map b3 j (by have h : b3.val.length = 9 := b3.property; omega))); omega)) =
+          BlincsSpec.wotsChainWalk (bytesToList p) l pos c (init c) 1 3) ∧
+      (∀ k (hk : k < 7), let c := (b2.val[k]'(by have h : b2.val.length = 12 := b2.property; omega)).val
+        bytesToList (ends2.val[c]'(by have h : ends2.val.length = 64 := ends2.property; have := hlt64 c (mem_2of4 (array_u8_mem_map b2 k (by have h : b2.val.length = 12 := b2.property; omega))); omega)) =
+          BlincsSpec.wotsChainWalk (bytesToList p) l pos c (init c) 2 2) ∧
+      (∀ m (hm : m < 5), let c := (b2.val[7 + m]'(by have h : b2.val.length = 12 := b2.property; omega)).val
+        bytesToList (ends2.val[c]'(by have h : ends2.val.length = 64 := ends2.property; have := hlt64 c (mem_2of4 (array_u8_mem_map b2 (7 + m) (by have h : b2.val.length = 12 := b2.property; omega))); omega)) =
+          BlincsSpec.wotsChainWalk (bytesToList p) l pos c (init c) 2 1) ∧
+      (∀ n (hn : n < 2), let c := (b1.val[n]'(by have h : b1.val.length = 14 := b1.property; omega)).val
+        bytesToList (ends2.val[c]'(by have h : ends2.val.length = 64 := ends2.property; have := hlt64 c (mem_1of4 (array_u8_mem_map b1 n (by have h : b1.val.length = 14 := b1.property; omega))); omega)) =
+          BlincsSpec.wotsChainWalk (bytesToList p) l pos c (init c) 3 1) ∧
+      (∀ c (hc : c < 64), c ∉ b3.val.map u8Val → c ∉ b2.val.map u8Val →
+        c ≠ (b1.val[0]'(by have h : b1.val.length = 14 := b1.property; omega)).val →
+        c ≠ (b1.val[1]'(by have h : b1.val.length = 14 := b1.property; omega)).val →
+        bytesToList (ends2.val[c]'(by have h : ends2.val.length = 64 := ends2.property; omega)) = init c) ⦄ := by
+  have hb4_lt : ∀ i (hi : i < 6), (b4.val[i]'(by have h : b4.val.length = 6 := b4.property; omega)).val < 64 :=
+    fun i hi => hlt64 _ (mem_4of4 (array_u8_mem_map b4 i (by have h : b4.val.length = 6 := b4.property; omega)))
+  have hb3_lt : ∀ j (hj : j < 9), (b3.val[j]'(by have h : b3.val.length = 9 := b3.property; omega)).val < 64 :=
+    fun j hj => hlt64 _ (mem_3of4 (array_u8_mem_map b3 j (by have h : b3.val.length = 9 := b3.property; omega)))
+  have hb2_lt : ∀ k (hk : k < 12), (b2.val[k]'(by have h : b2.val.length = 12 := b2.property; omega)).val < 64 :=
+    fun k hk => hlt64 _ (mem_2of4 (array_u8_mem_map b2 k (by have h : b2.val.length = 12 := b2.property; omega)))
+  have hnd_432 := (List.nodup_append.mp hnodup).1
+  have hnd_43 := (List.nodup_append.mp hnd_432).1
+  have hnd_b3 : (b3.val.map u8Val).Nodup := (List.nodup_append.mp hnd_43).2.1
+  have hnd_b2 : (b2.val.map u8Val).Nodup := (List.nodup_append.mp hnd_432).2.1
+  have hdisj_3_2 : ∀ x ∈ b3.val.map u8Val, x ∉ b2.val.map u8Val := fun x hx3 hx2 =>
+    (List.nodup_append.mp hnd_432).2.2 x (List.mem_append_right _ hx3) x hx2 rfl
+  have hdisj_3_1 : ∀ x ∈ b3.val.map u8Val, x ∉ b1.val.map u8Val := fun x hx3 hx1 =>
+    (List.nodup_append.mp hnodup).2.2 x (List.mem_append_left _ (List.mem_append_right _ hx3)) x hx1 rfl
+  have hdisj_2_1 : ∀ x ∈ b2.val.map u8Val, x ∉ b1.val.map u8Val := fun x hx2 hx1 =>
+    (List.nodup_append.mp hnodup).2.2 x (List.mem_append_right _ hx2) x hx1 rfl
+  unfold verified_path.wots_wave3
+  apply wots_wave3_prep B hB p ch_base l pos hbase b4 b3 b2 ends w_a init hb4_lt hb3_lt hb2_lt hwa_4 hwa_3 (fun k hk => he_2 k (by omega))
+  intro w_c hwc_4 hwc_3 hwc_2
+  step with wots_wave3_loop3_spec b3 ends w_c hb3_lt hnd_b3 as ⟨ends1, he1_3, he1_pres⟩
+  step with wots_wave3_loop4_spec b2 ends1 w_c hb2_lt hnd_b2 as ⟨ends2, he2_2, he2_pres⟩
+  refine ⟨hwc_4, ?_, ?_, ?_, ?_, ?_⟩
+  · intro j hj
+    have hne2 : ∀ k (hk : k < 7), (b3.val[j]'(by have h : b3.val.length = 9 := b3.property; omega)).val ≠ (b2.val[k]'(by have h : b2.val.length = 12 := b2.property; omega)).val :=
+      fun k hk heq => hdisj_3_2 _ (array_u8_mem_map b3 j (by have h : b3.val.length = 9 := b3.property; omega)) (heq ▸ array_u8_mem_map b2 k (by have h : b2.val.length = 12 := b2.property; omega))
+    rw [he2_pres _ (hb3_lt j hj) hne2, he1_3 j hj]; exact hwc_3 j hj
+  · intro k hk; rw [he2_2 k hk]; exact hwc_2 k hk
+  · intro m hm
+    have hne7 : ∀ k (hk : k < 7), (b2.val[7 + m]'(by have h : b2.val.length = 12 := b2.property; omega)).val ≠ (b2.val[k]'(by have h : b2.val.length = 12 := b2.property; omega)).val :=
+      fun k hk => array_u8_nodup_ne b2 hnd_b2 (7 + m) k (by have h : b2.val.length = 12 := b2.property; omega) (by have h : b2.val.length = 12 := b2.property; omega) (by omega)
+    have hnb3 : (b2.val[7 + m]'(by have h : b2.val.length = 12 := b2.property; omega)).val ∉ b3.val.map u8Val :=
+      fun hx => hdisj_3_2 _ hx (array_u8_mem_map b2 (7 + m) (by have h : b2.val.length = 12 := b2.property; omega))
+    rw [he2_pres _ (hb2_lt (7 + m) (by omega)) hne7, he1_pres _ (hb2_lt (7 + m) (by omega)) hnb3]; exact he_2 (7 + m) (by omega)
+  · intro n hn
+    have hne7 : ∀ k (hk : k < 7), (b1.val[n]'(by have h : b1.val.length = 14 := b1.property; omega)).val ≠ (b2.val[k]'(by have h : b2.val.length = 12 := b2.property; omega)).val :=
+      fun k hk heq => hdisj_2_1 _ (array_u8_mem_map b2 k (by have h : b2.val.length = 12 := b2.property; omega)) (heq ▸ array_u8_mem_map b1 n (by have h : b1.val.length = 14 := b1.property; omega))
+    have hnb3 : (b1.val[n]'(by have h : b1.val.length = 14 := b1.property; omega)).val ∉ b3.val.map u8Val :=
+      fun hx => hdisj_3_1 _ hx (array_u8_mem_map b1 n (by have h : b1.val.length = 14 := b1.property; omega))
+    rw [he2_pres _ (hlt64 _ (mem_1of4 (array_u8_mem_map b1 n (by have h : b1.val.length = 14 := b1.property; omega)))) hne7,
+        he1_pres _ (hlt64 _ (mem_1of4 (array_u8_mem_map b1 n (by have h : b1.val.length = 14 := b1.property; omega)))) hnb3]
+    exact he_1 n hn
+  · intro c hc hc3 hc2 hcb0 hcb1
+    rw [he2_pres c hc (fun k hk heq => hc2 (heq ▸ array_u8_mem_map b2 k (by have h : b2.val.length = 12 := b2.property; omega))),
+        he1_pres c hc hc3]
+    exact he_pres c hc hc2 hcb0 hcb1
+
+private theorem scatter_wave4_loop0_spec (b4 : Array Std.U8 6#usize)
+    (ends : Array (Array Std.U8 16#usize) 64#usize) (w_d : Array (Array Std.U8 16#usize) 22#usize)
+    (hb4_lt : ∀ (i : Nat) (hi : i < 6), (b4.val[i]'(by have h : b4.val.length = 6 := b4.property; omega)).val < 64)
+    (hnd_b4 : (b4.val.map u8Val).Nodup) :
+    verified_path.scatter_wave4_loop0 ends b4 w_d 0#usize ⦃ ends1 =>
+      (∀ (i : Nat) (hi : i < 6),
+        ends1.val[(b4.val[i]'(by have h : b4.val.length = 6 := b4.property; omega)).val]'(by have h : ends1.val.length = 64 := ends1.property; have := hb4_lt i hi; omega) =
+          w_d.val[i]'(by have h : w_d.val.length = 22 := w_d.property; omega)) ∧
+      (∀ (c : Nat) (hc : c < 64), c ∉ b4.val.map u8Val →
+        ends1.val[c]'(by have h : ends1.val.length = 64 := ends1.property; omega) =
+          ends.val[c]'(by have h : ends.val.length = 64 := ends.property; omega)) ⦄ := by
+  have hmax := usize_max_ge
+  unfold verified_path.scatter_wave4_loop0
+  apply loop.spec_decr_nat
+    (inv := fun s => ∃ (hi : s.2.val ≤ 6),
+      (∀ t (ht : t < s.2.val),
+        s.1.val[(b4.val[t]'(by have h : b4.val.length = 6 := b4.property; omega)).val]'(by have h : s.1.val.length = 64 := s.1.property; have := hb4_lt t (by omega); omega) =
+          w_d.val[t]'(by have h : w_d.val.length = 22 := w_d.property; omega)) ∧
+      (∀ c (hc : c < 64), c ∉ b4.val.map u8Val →
+        s.1.val[c]'(by have h : s.1.val.length = 64 := s.1.property; omega) =
+          ends.val[c]'(by have h : ends.val.length = 64 := ends.property; omega)))
+    (measure := fun s => 6 - s.2.val)
+  · intro ⟨e, i⟩ ⟨hi, hdone, hpres⟩; dsimp only at hi hdone hpres; unfold verified_path.scatter_wave4_loop0.body
+    by_cases hlt : i < 6#usize
+    · simp only [hlt, ↓reduceIte]; have hiv : i.val < 6 := hlt
+      step as ⟨a, ha⟩; step as ⟨c, hc⟩; step as ⟨cu, hcu⟩
+      have hcu_v : cu.val = c.val := by rw [hcu]; exact u8_cast_usize_val c
+      have hc_lt : c.val < 64 := by rw [hc]; exact hb4_lt i.val hiv
+      step as ⟨e1, he1⟩; step as ⟨i1, hi1⟩
+      refine ⟨⟨by omega, ?_, ?_⟩, by omega⟩
+      · intro t ht; by_cases hti : t = i.val
+        · subst hti
+          have hceq : (b4.val[i.val]'(by have h : b4.val.length = 6 := b4.property; omega)).val = cu.val := by rw [hcu_v, hc]
+          rw [he1, array_set_get_eq e cu a _ hceq, ha]
+        · have hne : cu.val ≠ (b4.val[t]'(by have h : b4.val.length = 6 := b4.property; omega)).val := by
+            rw [hcu_v, hc]; exact array_u8_nodup_ne b4 hnd_b4 i.val t (by have h : b4.val.length = 6 := b4.property; omega) (by have h : b4.val.length = 6 := b4.property; omega) (by omega)
+          rw [he1, array_set_get_ne _ _ _ _ _ hne]; exact hdone t (by omega)
+      · intro x hx hx4
+        have hne : cu.val ≠ x := by intro heq; rw [hcu_v, hc] at heq; exact hx4 (heq ▸ array_u8_mem_map b4 i.val (by have h : b4.val.length = 6 := b4.property; omega))
+        rw [he1, array_set_get_ne _ _ _ _ _ hne]; exact hpres x hx hx4
+    · simp only [hlt, ↓reduceIte]; apply wp_ok; dsimp only
+      have hi6 : i.val = 6 := by have : ¬ (i.val < 6) := hlt; omega
+      exact ⟨fun t ht => hdone t (by omega), hpres⟩
+  · exact ⟨Nat.zero_le _, fun t ht => absurd ht (Nat.not_lt_zero t), fun _ _ _ => rfl⟩
+
+private theorem scatter_wave4_loop1_spec (b2 : Array Std.U8 12#usize)
+    (ends1 : Array (Array Std.U8 16#usize) 64#usize) (w_d : Array (Array Std.U8 16#usize) 22#usize)
+    (hb2_lt : ∀ (k : Nat) (hk : k < 12), (b2.val[k]'(by have h : b2.val.length = 12 := b2.property; omega)).val < 64)
+    (hnd_b2 : (b2.val.map u8Val).Nodup) :
+    verified_path.scatter_wave4_loop1 ends1 b2 w_d 0#usize ⦃ ends2 =>
+      (∀ (m : Nat) (hm : m < 5),
+        ends2.val[(b2.val[7 + m]'(by have h : b2.val.length = 12 := b2.property; omega)).val]'(by have h : ends2.val.length = 64 := ends2.property; have := hb2_lt (7 + m) (by omega); omega) =
+          w_d.val[6 + m]'(by have h : w_d.val.length = 22 := w_d.property; omega)) ∧
+      (∀ (c : Nat) (hc : c < 64), (∀ (m : Nat) (hm : m < 5), c ≠ (b2.val[7 + m]'(by have h : b2.val.length = 12 := b2.property; omega)).val) →
+        ends2.val[c]'(by have h : ends2.val.length = 64 := ends2.property; omega) =
+          ends1.val[c]'(by have h : ends1.val.length = 64 := ends1.property; omega)) ⦄ := by
+  have hmax := usize_max_ge
+  unfold verified_path.scatter_wave4_loop1
+  apply loop.spec_decr_nat
+    (inv := fun s => ∃ (hm : s.2.val ≤ 5),
+      (∀ t (ht : t < s.2.val),
+        s.1.val[(b2.val[7 + t]'(by have h : b2.val.length = 12 := b2.property; omega)).val]'(by have h : s.1.val.length = 64 := s.1.property; have := hb2_lt (7 + t) (by omega); omega) =
+          w_d.val[6 + t]'(by have h : w_d.val.length = 22 := w_d.property; omega)) ∧
+      (∀ c (hc : c < 64), (∀ t (ht : t < s.2.val), c ≠ (b2.val[7 + t]'(by have h : b2.val.length = 12 := b2.property; omega)).val) →
+        s.1.val[c]'(by have h : s.1.val.length = 64 := s.1.property; omega) =
+          ends1.val[c]'(by have h : ends1.val.length = 64 := ends1.property; omega)))
+    (measure := fun s => 5 - s.2.val)
+  · intro ⟨e, m⟩ ⟨hm, hdone, hpres⟩; dsimp only at hm hdone hpres; unfold verified_path.scatter_wave4_loop1.body
+    by_cases hlt : m < 5#usize
+    · simp only [hlt, ↓reduceIte]; have hmv : m.val < 5 := hlt
+      step as ⟨slot, hslot⟩; step as ⟨a, ha⟩; step as ⟨idx_b, hidx_b⟩; step as ⟨c, hc⟩; step as ⟨cu, hcu⟩
+      have hcu_v : cu.val = c.val := by rw [hcu]; exact u8_cast_usize_val c
+      have hc_lt : c.val < 64 := by rw [hc]; exact hb2_lt idx_b.val (by omega)
+      step as ⟨e1, he1⟩; step as ⟨m1, hm1⟩
+      refine ⟨⟨by omega, ?_, ?_⟩, by omega⟩
+      · intro t ht; by_cases htm : t = m.val
+        · subst htm
+          have hidx_e : idx_b.val = 7 + m.val := by omega
+          have hceq : (b2.val[7 + m.val]'(by have h : b2.val.length = 12 := b2.property; omega)).val = cu.val :=
+            (hcu_v.trans (congrArg UScalar.val (hc.trans (list_get_eq_of_idx b2.val hidx_e _ _)))).symm
+          have hslot_e : slot.val = 6 + m.val := by omega
+          rw [he1, array_set_get_eq e cu a _ hceq, ha, list_get_eq_of_idx w_d.val hslot_e _ (by have h : w_d.val.length = 22 := w_d.property; omega)]
+        · have hne : cu.val ≠ (b2.val[7 + t]'(by have h : b2.val.length = 12 := b2.property; omega)).val := by
+            rw [hcu_v, hc]; exact array_u8_nodup_ne b2 hnd_b2 idx_b.val (7 + t) (by have h : b2.val.length = 12 := b2.property; omega) (by have h : b2.val.length = 12 := b2.property; omega) (by omega)
+          rw [he1, array_set_get_ne _ _ _ _ _ hne]; exact hdone t (by omega)
+      · intro x hx hne_all
+        have hidx_e : idx_b.val = 7 + m.val := by omega
+        have hne : cu.val ≠ x := by
+          rw [hcu_v, hc, list_get_eq_of_idx b2.val hidx_e _ (by have h : b2.val.length = 12 := b2.property; omega)]; exact Ne.symm (hne_all m.val (by omega))
+        rw [he1, array_set_get_ne _ _ _ _ _ hne]; exact hpres x hx (fun t ht => hne_all t (by omega))
+    · simp only [hlt, ↓reduceIte]; apply wp_ok; dsimp only
+      have hm5 : m.val = 5 := by have : ¬ (m.val < 5) := hlt; omega
+      exact ⟨fun t ht => hdone t (by omega), fun x hx hne => hpres x hx (fun t ht => hne t (by omega))⟩
+  · exact ⟨Nat.zero_le _, fun t ht => absurd ht (Nat.not_lt_zero t), fun _ _ _ => rfl⟩
+
+private theorem scatter_wave4_loop2_spec (b1 : Array Std.U8 14#usize)
+    (ends2 : Array (Array Std.U8 16#usize) 64#usize) (w_d : Array (Array Std.U8 16#usize) 22#usize)
+    (hb1_lt : ∀ (n : Nat) (hn : n < 14), (b1.val[n]'(by have h : b1.val.length = 14 := b1.property; omega)).val < 64)
+    (hnd_b1 : (b1.val.map u8Val).Nodup) :
+    verified_path.scatter_wave4_loop2 ends2 b1 w_d 0#usize ⦃ ends3 =>
+      (∀ (n : Nat) (hn : n < 11),
+        ends3.val[(b1.val[2 + n]'(by have h : b1.val.length = 14 := b1.property; omega)).val]'(by have h : ends3.val.length = 64 := ends3.property; have := hb1_lt (2 + n) (by omega); omega) =
+          w_d.val[11 + n]'(by have h : w_d.val.length = 22 := w_d.property; omega)) ∧
+      (∀ (c : Nat) (hc : c < 64), (∀ (n : Nat) (hn : n < 11), c ≠ (b1.val[2 + n]'(by have h : b1.val.length = 14 := b1.property; omega)).val) →
+        ends3.val[c]'(by have h : ends3.val.length = 64 := ends3.property; omega) =
+          ends2.val[c]'(by have h : ends2.val.length = 64 := ends2.property; omega)) ⦄ := by
+  have hmax := usize_max_ge
+  unfold verified_path.scatter_wave4_loop2
+  apply loop.spec_decr_nat
+    (inv := fun s => ∃ (hn : s.2.val ≤ 11),
+      (∀ t (ht : t < s.2.val),
+        s.1.val[(b1.val[2 + t]'(by have h : b1.val.length = 14 := b1.property; omega)).val]'(by have h : s.1.val.length = 64 := s.1.property; have := hb1_lt (2 + t) (by omega); omega) =
+          w_d.val[11 + t]'(by have h : w_d.val.length = 22 := w_d.property; omega)) ∧
+      (∀ c (hc : c < 64), (∀ t (ht : t < s.2.val), c ≠ (b1.val[2 + t]'(by have h : b1.val.length = 14 := b1.property; omega)).val) →
+        s.1.val[c]'(by have h : s.1.val.length = 64 := s.1.property; omega) =
+          ends2.val[c]'(by have h : ends2.val.length = 64 := ends2.property; omega)))
+    (measure := fun s => 11 - s.2.val)
+  · intro ⟨e, n⟩ ⟨hn, hdone, hpres⟩; dsimp only at hn hdone hpres; unfold verified_path.scatter_wave4_loop2.body
+    by_cases hlt : n < 11#usize
+    · simp only [hlt, ↓reduceIte]; have hnv : n.val < 11 := hlt
+      step as ⟨slot, hslot⟩; step as ⟨a, ha⟩; step as ⟨idx_b, hidx_b⟩; step as ⟨c, hc⟩; step as ⟨cu, hcu⟩
+      have hcu_v : cu.val = c.val := by rw [hcu]; exact u8_cast_usize_val c
+      have hc_lt : c.val < 64 := by rw [hc]; exact hb1_lt idx_b.val (by omega)
+      step as ⟨e1, he1⟩; step as ⟨n1, hn1⟩
+      refine ⟨⟨by omega, ?_, ?_⟩, by omega⟩
+      · intro t ht; by_cases htn : t = n.val
+        · subst htn
+          have hidx_e : idx_b.val = 2 + n.val := by omega
+          have hceq : (b1.val[2 + n.val]'(by have h : b1.val.length = 14 := b1.property; omega)).val = cu.val :=
+            (hcu_v.trans (congrArg UScalar.val (hc.trans (list_get_eq_of_idx b1.val hidx_e _ _)))).symm
+          have hslot_e : slot.val = 11 + n.val := by omega
+          rw [he1, array_set_get_eq e cu a _ hceq, ha, list_get_eq_of_idx w_d.val hslot_e _ (by have h : w_d.val.length = 22 := w_d.property; omega)]
+        · have hne : cu.val ≠ (b1.val[2 + t]'(by have h : b1.val.length = 14 := b1.property; omega)).val := by
+            rw [hcu_v, hc]; exact array_u8_nodup_ne b1 hnd_b1 idx_b.val (2 + t) (by have h : b1.val.length = 14 := b1.property; omega) (by have h : b1.val.length = 14 := b1.property; omega) (by omega)
+          rw [he1, array_set_get_ne _ _ _ _ _ hne]; exact hdone t (by omega)
+      · intro x hx hne_all
+        have hidx_e : idx_b.val = 2 + n.val := by omega
+        have hne : cu.val ≠ x := by
+          rw [hcu_v, hc, list_get_eq_of_idx b1.val hidx_e _ (by have h : b1.val.length = 14 := b1.property; omega)]; exact Ne.symm (hne_all n.val (by omega))
+        rw [he1, array_set_get_ne _ _ _ _ _ hne]; exact hpres x hx (fun t ht => hne_all t (by omega))
+    · simp only [hlt, ↓reduceIte]; apply wp_ok; dsimp only
+      have hn11 : n.val = 11 := by have : ¬ (n.val < 11) := hlt; omega
+      exact ⟨fun t ht => hdone t (by omega), fun x hx hne => hpres x hx (fun t ht => hne t (by omega))⟩
+  · exact ⟨Nat.zero_le _, fun t ht => absurd ht (Nat.not_lt_zero t), fun _ _ _ => rfl⟩
+
+private theorem wots_wave4_prep {T α : Type _} (B : blincs_verify_kernels.VerifyBackend T)
+    (hB : VerifyBackendSound B) (p : Array Std.U8 32#usize) (ch_base : Std.U64)
+    (l pos : Nat) (hbase : ch_base.val = BlincsSpec.tWotsChain l pos 0 0)
+    (b4 : Array Std.U8 6#usize) (b2 : Array Std.U8 12#usize) (b1 : Array Std.U8 14#usize)
+    (ends : Array (Array Std.U8 16#usize) 64#usize) (w_c : Array (Array Std.U8 16#usize) 22#usize)
+    (init : Nat → List UInt8)
+    (hb4_lt : ∀ i (hi : i < 6), (b4.val[i]'(by have h : b4.val.length = 6 := b4.property; omega)).val < 64)
+    (hb2_lt : ∀ k (hk : k < 12), (b2.val[k]'(by have h : b2.val.length = 12 := b2.property; omega)).val < 64)
+    (hb1_lt : ∀ n (hn : n < 14), (b1.val[n]'(by have h : b1.val.length = 14 := b1.property; omega)).val < 64)
+    (hwc_4 : ∀ i (hi : i < 6), let c := (b4.val[i]'(by have h : b4.val.length = 6 := b4.property; omega)).val
+      bytesToList (w_c.val[i]'(by have h : w_c.val.length = 22 := w_c.property; omega)) =
+        BlincsSpec.wotsChainWalk (bytesToList p) l pos c (init c) 0 3)
+    (he_2hi : ∀ m (hm : m < 5), let c := (b2.val[7 + m]'(by have h : b2.val.length = 12 := b2.property; omega)).val
+      bytesToList (ends.val[c]'(by have h : ends.val.length = 64 := ends.property; have := hb2_lt (7 + m) (by omega); omega)) =
+        BlincsSpec.wotsChainWalk (bytesToList p) l pos c (init c) 2 1)
+    (he_1hi : ∀ n (hn : n < 11), let c := (b1.val[2 + n]'(by have h : b1.val.length = 14 := b1.property; omega)).val
+      bytesToList (ends.val[c]'(by have h : ends.val.length = 64 := ends.property; have := hb1_lt (2 + n) (by omega); omega)) = init c)
+    (k : Array (Array Std.U8 16#usize) 22#usize → Result α) (Q : α → Prop)
+    (hk : ∀ w_d,
+        (∀ i (hi : i < 6), let c := (b4.val[i]'(by have h : b4.val.length = 6 := b4.property; omega)).val
+          bytesToList (w_d.val[i]'(by have h : w_d.val.length = 22 := w_d.property; omega)) =
+            BlincsSpec.wotsChainWalk (bytesToList p) l pos c (init c) 0 4) →
+        (∀ m (hm : m < 5), let c := (b2.val[7 + m]'(by have h : b2.val.length = 12 := b2.property; omega)).val
+          bytesToList (w_d.val[6 + m]'(by have h : w_d.val.length = 22 := w_d.property; omega)) =
+            BlincsSpec.wotsChainWalk (bytesToList p) l pos c (init c) 2 2) →
+        (∀ n (hn : n < 11), let c := (b1.val[2 + n]'(by have h : b1.val.length = 14 := b1.property; omega)).val
+          bytesToList (w_d.val[11 + n]'(by have h : w_d.val.length = 22 := w_d.property; omega)) =
+            BlincsSpec.wotsChainWalk (bytesToList p) l pos c (init c) 3 1) →
+        k w_d ⦃ Q ⦄) :
+    (do
+      let w_ctr := Array.repeat 22#usize 0#u64
+      let w_ctr1 ← verified_path.wots_wave4_loop0 ch_base b4 w_ctr 0#usize
+      let (w_c1, w_ctr2) ← verified_path.wots_wave4_loop1 ch_base b2 ends w_c w_ctr1 0#usize
+      let (w_c2, w_ctr3) ← verified_path.wots_wave4_loop2 ch_base b1 ends w_c1 w_ctr2 0#usize
+      let w_d ← B.thash16_in16_x22 p w_c2 w_ctr3
+      k w_d) ⦃ Q ⦄ := by
+  have hmax := usize_max_ge
+  have hl0 : verified_path.wots_wave4_loop0 ch_base b4 (Array.repeat 22#usize 0#u64) 0#usize ⦃ wc1 =>
+        ∀ i (hi : i < 6), u64ToUInt64 (wc1.val[i]'(by have h : wc1.val.length = 22 := wc1.property; omega)) =
+          UInt64.ofNat (BlincsSpec.tWotsChain l pos (b4.val[i]'(by have h : b4.val.length = 6 := b4.property; omega)).val 3) ⦄ := by
+    unfold verified_path.wots_wave4_loop0
+    apply loop.spec_decr_nat
+      (inv := fun s => ∃ (hi : s.2.val ≤ 6), ∀ t (ht : t < s.2.val),
+        u64ToUInt64 (s.1.val[t]'(by have h : s.1.val.length = 22 := s.1.property; omega)) =
+          UInt64.ofNat (BlincsSpec.tWotsChain l pos (b4.val[t]'(by have h : b4.val.length = 6 := b4.property; omega)).val 3))
+      (measure := fun s => 6 - s.2.val)
+    · intro ⟨wc, i⟩ ⟨hi, hinv⟩; dsimp only at hi hinv; unfold verified_path.wots_wave4_loop0.body
+      by_cases hlt : i < 6#usize
+      · simp only [hlt, ↓reduceIte]; have hiv : i.val < 6 := hlt
+        step as ⟨c, hc⟩; step with rust_wots_ctr_spec ch_base c 3#u8 l pos hbase (by rw [hc]; exact hb4_lt i.val hiv) (by decide) as ⟨ct, hct⟩
+        step as ⟨wc', hwc'⟩; step as ⟨i1, hi1⟩
+        refine ⟨⟨by omega, ?_⟩, by omega⟩
+        intro t ht; by_cases hti : t = i.val
+        · subst hti; rw [hwc', array_set_get_self, hct, hc]
+        · rw [hwc', array_set_get_ne _ _ _ _ _ (by omega)]; exact hinv t (by omega)
+      · simp only [hlt, ↓reduceIte]; apply wp_ok; dsimp only
+        have hi6 : i.val = 6 := by have : ¬ (i.val < 6) := hlt; omega
+        exact fun t ht => hinv t (by omega)
+    · exact ⟨Nat.zero_le _, fun t ht => absurd ht (Nat.not_lt_zero t)⟩
+  step with hl0 as ⟨wc1, hwc1⟩
+  have hl1 : verified_path.wots_wave4_loop1 ch_base b2 ends w_c wc1 0#usize ⦃ q =>
+        (∀ i (hi : i < 6), let c := (b4.val[i]'(by have h : b4.val.length = 6 := b4.property; omega)).val
+          bytesToList (q.1.val[i]'(by have h : q.1.val.length = 22 := q.1.property; omega)) =
+            BlincsSpec.wotsChainWalk (bytesToList p) l pos c (init c) 0 3 ∧
+          u64ToUInt64 (q.2.val[i]'(by have h : q.2.val.length = 22 := q.2.property; omega)) =
+            UInt64.ofNat (BlincsSpec.tWotsChain l pos c 3)) ∧
+        (∀ m (hm : m < 5), let c := (b2.val[7 + m]'(by have h : b2.val.length = 12 := b2.property; omega)).val
+          bytesToList (q.1.val[6 + m]'(by have h : q.1.val.length = 22 := q.1.property; omega)) =
+            BlincsSpec.wotsChainWalk (bytesToList p) l pos c (init c) 2 1 ∧
+          u64ToUInt64 (q.2.val[6 + m]'(by have h : q.2.val.length = 22 := q.2.property; omega)) =
+            UInt64.ofNat (BlincsSpec.tWotsChain l pos c 3)) ⦄ := by
+    unfold verified_path.wots_wave4_loop1
+    apply loop.spec_decr_nat
+      (inv := fun s => ∃ (hm : s.2.2.val ≤ 5),
+        (∀ i (hi : i < 6), let c := (b4.val[i]'(by have h : b4.val.length = 6 := b4.property; omega)).val
+          bytesToList (s.1.val[i]'(by have h : s.1.val.length = 22 := s.1.property; omega)) =
+            BlincsSpec.wotsChainWalk (bytesToList p) l pos c (init c) 0 3 ∧
+          u64ToUInt64 (s.2.1.val[i]'(by have h : s.2.1.val.length = 22 := s.2.1.property; omega)) =
+            UInt64.ofNat (BlincsSpec.tWotsChain l pos c 3)) ∧
+        (∀ t (ht : t < s.2.2.val), let c := (b2.val[7 + t]'(by have h : b2.val.length = 12 := b2.property; omega)).val
+          bytesToList (s.1.val[6 + t]'(by have h : s.1.val.length = 22 := s.1.property; omega)) =
+            BlincsSpec.wotsChainWalk (bytesToList p) l pos c (init c) 2 1 ∧
+          u64ToUInt64 (s.2.1.val[6 + t]'(by have h : s.2.1.val.length = 22 := s.2.1.property; omega)) =
+            UInt64.ofNat (BlincsSpec.tWotsChain l pos c 3)))
+      (measure := fun s => 5 - s.2.2.val)
+    · intro ⟨wc_, wct, m⟩ ⟨hm, h4, h2⟩; dsimp only at hm h4 h2; unfold verified_path.wots_wave4_loop1.body
+      by_cases hlt : m < 5#usize
+      · simp only [hlt, ↓reduceIte]; have hmv : m.val < 5 := hlt
+        step as ⟨idx_b, hidx_b⟩; step as ⟨c, hc⟩; step as ⟨cu, hcu⟩
+        have hcu_v : cu.val = c.val := by rw [hcu]; exact u8_cast_usize_val c
+        have hc_lt : c.val < 64 := by rw [hc]; exact hb2_lt idx_b.val (by omega)
+        step as ⟨a, ha⟩; step as ⟨slot, hslot⟩; step as ⟨wc1', hwc1'⟩
+        step as ⟨c2, hc2⟩
+        step with rust_wots_ctr_spec ch_base c2 3#u8 l pos hbase (by rw [hc2]; exact hb2_lt idx_b.val (by omega)) (by decide) as ⟨ct, hct⟩
+        step as ⟨wct1, hwct1⟩; step as ⟨m1, hm1⟩
+        refine ⟨⟨by omega, ?_, ?_⟩, by omega⟩
+        · intro i hi; exact ⟨by rw [hwc1', array_set_get_ne _ _ _ _ _ (by omega)]; exact (h4 i hi).1,
+                             by rw [hwct1, array_set_get_ne _ _ _ _ _ (by omega)]; exact (h4 i hi).2⟩
+        · intro t ht; by_cases htm : t = m.val
+          · subst htm; have heq : 6 + m.val = slot.val := by omega
+            have hidx_e : idx_b.val = 7 + m.val := by omega
+            have hcu_b2 : cu.val = (b2.val[7 + m.val]'(by have h : b2.val.length = 12 := b2.property; omega)).val :=
+              hcu_v.trans (congrArg UScalar.val (hc.trans (list_get_eq_of_idx b2.val hidx_e _ _)))
+            have hc2_b2 : c2.val = (b2.val[7 + m.val]'(by have h : b2.val.length = 12 := b2.property; omega)).val :=
+              congrArg UScalar.val (hc2.trans (list_get_eq_of_idx b2.val hidx_e _ _))
+            refine ⟨?_, ?_⟩
+            · rw [hwc1', array_set_get_eq wc_ slot a _ heq, ha, list_get_eq_of_idx ends.val hcu_b2]; exact he_2hi m.val hmv
+            · rw [hwct1, array_set_get_eq wct slot ct _ heq, hct, hc2_b2]
+          · exact ⟨by rw [hwc1', array_set_get_ne _ _ _ _ _ (by omega)]; exact (h2 t (by omega)).1,
+                   by rw [hwct1, array_set_get_ne _ _ _ _ _ (by omega)]; exact (h2 t (by omega)).2⟩
+      · simp only [hlt, ↓reduceIte]; apply wp_ok; dsimp only
+        have hm5 : m.val = 5 := by have : ¬ (m.val < 5) := hlt; omega
+        exact ⟨h4, fun t ht => h2 t (by omega)⟩
+    · exact ⟨Nat.zero_le _, fun i hi => ⟨hwc_4 i hi, hwc1 i hi⟩, fun t ht => absurd ht (Nat.not_lt_zero t)⟩
+  step with hl1 as ⟨wc1', wct2, hwc1'_4, hwc1'_2⟩
+  have hl2 : verified_path.wots_wave4_loop2 ch_base b1 ends wc1' wct2 0#usize ⦃ q =>
+        (∀ i (hi : i < 6), let c := (b4.val[i]'(by have h : b4.val.length = 6 := b4.property; omega)).val
+          bytesToList (q.1.val[i]'(by have h : q.1.val.length = 22 := q.1.property; omega)) =
+            BlincsSpec.wotsChainWalk (bytesToList p) l pos c (init c) 0 3 ∧
+          u64ToUInt64 (q.2.val[i]'(by have h : q.2.val.length = 22 := q.2.property; omega)) =
+            UInt64.ofNat (BlincsSpec.tWotsChain l pos c 3)) ∧
+        (∀ m (hm : m < 5), let c := (b2.val[7 + m]'(by have h : b2.val.length = 12 := b2.property; omega)).val
+          bytesToList (q.1.val[6 + m]'(by have h : q.1.val.length = 22 := q.1.property; omega)) =
+            BlincsSpec.wotsChainWalk (bytesToList p) l pos c (init c) 2 1 ∧
+          u64ToUInt64 (q.2.val[6 + m]'(by have h : q.2.val.length = 22 := q.2.property; omega)) =
+            UInt64.ofNat (BlincsSpec.tWotsChain l pos c 3)) ∧
+        (∀ n (hn : n < 11), let c := (b1.val[2 + n]'(by have h : b1.val.length = 14 := b1.property; omega)).val
+          bytesToList (q.1.val[11 + n]'(by have h : q.1.val.length = 22 := q.1.property; omega)) = init c ∧
+          u64ToUInt64 (q.2.val[11 + n]'(by have h : q.2.val.length = 22 := q.2.property; omega)) =
+            UInt64.ofNat (BlincsSpec.tWotsChain l pos c 3)) ⦄ := by
+    unfold verified_path.wots_wave4_loop2
+    apply loop.spec_decr_nat
+      (inv := fun s => ∃ (hn : s.2.2.val ≤ 11),
+        (∀ i (hi : i < 6), let c := (b4.val[i]'(by have h : b4.val.length = 6 := b4.property; omega)).val
+          bytesToList (s.1.val[i]'(by have h : s.1.val.length = 22 := s.1.property; omega)) =
+            BlincsSpec.wotsChainWalk (bytesToList p) l pos c (init c) 0 3 ∧
+          u64ToUInt64 (s.2.1.val[i]'(by have h : s.2.1.val.length = 22 := s.2.1.property; omega)) =
+            UInt64.ofNat (BlincsSpec.tWotsChain l pos c 3)) ∧
+        (∀ m (hm : m < 5), let c := (b2.val[7 + m]'(by have h : b2.val.length = 12 := b2.property; omega)).val
+          bytesToList (s.1.val[6 + m]'(by have h : s.1.val.length = 22 := s.1.property; omega)) =
+            BlincsSpec.wotsChainWalk (bytesToList p) l pos c (init c) 2 1 ∧
+          u64ToUInt64 (s.2.1.val[6 + m]'(by have h : s.2.1.val.length = 22 := s.2.1.property; omega)) =
+            UInt64.ofNat (BlincsSpec.tWotsChain l pos c 3)) ∧
+        (∀ t (ht : t < s.2.2.val), let c := (b1.val[2 + t]'(by have h : b1.val.length = 14 := b1.property; omega)).val
+          bytesToList (s.1.val[11 + t]'(by have h : s.1.val.length = 22 := s.1.property; omega)) = init c ∧
+          u64ToUInt64 (s.2.1.val[11 + t]'(by have h : s.2.1.val.length = 22 := s.2.1.property; omega)) =
+            UInt64.ofNat (BlincsSpec.tWotsChain l pos c 3)))
+      (measure := fun s => 11 - s.2.2.val)
+    · intro ⟨wc_, wct, n⟩ ⟨hn, h4, h2, h1⟩; dsimp only at hn h4 h2 h1; unfold verified_path.wots_wave4_loop2.body
+      by_cases hlt : n < 11#usize
+      · simp only [hlt, ↓reduceIte]; have hnv : n.val < 11 := hlt
+        step as ⟨idx_b, hidx_b⟩; step as ⟨c, hc⟩; step as ⟨cu, hcu⟩
+        have hcu_v : cu.val = c.val := by rw [hcu]; exact u8_cast_usize_val c
+        have hc_lt : c.val < 64 := by rw [hc]; exact hb1_lt idx_b.val (by omega)
+        step as ⟨a, ha⟩; step as ⟨slot, hslot⟩; step as ⟨wc2', hwc2'⟩
+        step as ⟨c2, hc2⟩
+        step with rust_wots_ctr_spec ch_base c2 3#u8 l pos hbase (by rw [hc2]; exact hb1_lt idx_b.val (by omega)) (by decide) as ⟨ct, hct⟩
+        step as ⟨wct3, hwct3⟩; step as ⟨n1, hn1⟩
+        refine ⟨⟨by omega, ?_, ?_, ?_⟩, by omega⟩
+        · intro i hi; exact ⟨by rw [hwc2', array_set_get_ne _ _ _ _ _ (by omega)]; exact (h4 i hi).1,
+                             by rw [hwct3, array_set_get_ne _ _ _ _ _ (by omega)]; exact (h4 i hi).2⟩
+        · intro m hm; exact ⟨by rw [hwc2', array_set_get_ne _ _ _ _ _ (by omega)]; exact (h2 m hm).1,
+                             by rw [hwct3, array_set_get_ne _ _ _ _ _ (by omega)]; exact (h2 m hm).2⟩
+        · intro t ht; by_cases htn : t = n.val
+          · subst htn; have heq : 11 + n.val = slot.val := by omega
+            have hidx_e : idx_b.val = 2 + n.val := by omega
+            have hcu_b1 : cu.val = (b1.val[2 + n.val]'(by have h : b1.val.length = 14 := b1.property; omega)).val :=
+              hcu_v.trans (congrArg UScalar.val (hc.trans (list_get_eq_of_idx b1.val hidx_e _ _)))
+            have hc2_b1 : c2.val = (b1.val[2 + n.val]'(by have h : b1.val.length = 14 := b1.property; omega)).val :=
+              congrArg UScalar.val (hc2.trans (list_get_eq_of_idx b1.val hidx_e _ _))
+            refine ⟨?_, ?_⟩
+            · rw [hwc2', array_set_get_eq wc_ slot a _ heq, ha, list_get_eq_of_idx ends.val hcu_b1]; exact he_1hi n.val hnv
+            · rw [hwct3, array_set_get_eq wct slot ct _ heq, hct, hc2_b1]
+          · exact ⟨by rw [hwc2', array_set_get_ne _ _ _ _ _ (by omega)]; exact (h1 t (by omega)).1,
+                   by rw [hwct3, array_set_get_ne _ _ _ _ _ (by omega)]; exact (h1 t (by omega)).2⟩
+      · simp only [hlt, ↓reduceIte]; apply wp_ok; dsimp only
+        have hn11 : n.val = 11 := by have : ¬ (n.val < 11) := hlt; omega
+        exact ⟨h4, h2, fun t ht => h1 t (by omega)⟩
+    · exact ⟨Nat.zero_le _, hwc1'_4, hwc1'_2, fun t ht => absurd ht (Nat.not_lt_zero t)⟩
+  step with hl2 as ⟨wc2', wct3, hwc2'_4, hwc2'_2, hwc2'_1⟩
+  step with hB.thash16_in16_x22_spec p wc2' wct3 as ⟨w_d, hw_d⟩
+  apply hk w_d
+  · intro i hi; rw [hw_d i (by omega), (hwc2'_4 i hi).1, (hwc2'_4 i hi).2]; exact wotsChainWalk_snoc (bytesToList p) l pos _ _ 0 3
+  · intro m hm; rw [hw_d (6 + m) (by omega), (hwc2'_2 m hm).1, (hwc2'_2 m hm).2]; exact wotsChainWalk_snoc (bytesToList p) l pos _ _ 2 1
+  · intro n hn; rw [hw_d (11 + n) (by omega), (hwc2'_1 n hn).1, (hwc2'_1 n hn).2]; exact wotsChainWalk_snoc (bytesToList p) l pos _ _ 3 0
+
+private theorem array_u8_mem_iff_exists {n : Std.Usize} (a : Array Std.U8 n) (c : Nat) :
+    c ∈ a.val.map u8Val ↔ ∃ (i : Nat), ∃ (hi : i < n.val), (a.val[i]'(by have h : a.val.length = n.val := a.property; omega)).val = c := by
+  have hlen : a.val.length = n.val := a.property
+  constructor
+  · intro hm; rcases List.mem_map.mp hm with ⟨x, hxm, rfl⟩
+    rcases List.mem_iff_getElem.mp hxm with ⟨i, hi, rfl⟩
+    exact ⟨i, by omega, rfl⟩
+  · rintro ⟨i, hi, rfl⟩; exact array_u8_mem_map a i (by omega)
+
+private theorem scatter_wave4_spec (p_bytes : List UInt8) (l pos : Nat)
+    (b4 : Array Std.U8 6#usize) (b3 : Array Std.U8 9#usize)
+    (b2 : Array Std.U8 12#usize) (b1 : Array Std.U8 14#usize)
+    (ends : Array (Array Std.U8 16#usize) 64#usize) (w_d : Array (Array Std.U8 16#usize) 22#usize)
+    (last_c : Std.U8) (last_out : Array Std.U8 16#usize) (init : Nat → List UInt8)
+    (hnodup : (b4.val.map u8Val ++ b3.val.map u8Val ++ b2.val.map u8Val ++ b1.val.map u8Val).Nodup)
+    (hlt64 : ∀ c ∈ b4.val.map u8Val ++ b3.val.map u8Val ++ b2.val.map u8Val ++ b1.val.map u8Val, c < 64)
+    (hlast_c : last_c = b1.val[13]'(by have h : b1.val.length = 14 := b1.property; omega))
+    (hlast_out : bytesToList last_out = BlincsSpec.wotsChainWalk p_bytes l pos last_c.val (init last_c.val) 3 1)
+    (hwd_4 : ∀ (i : Nat) (hi : i < 6), let c := (b4.val[i]'(by have h : b4.val.length = 6 := b4.property; omega)).val
+      bytesToList (w_d.val[i]'(by have h : w_d.val.length = 22 := w_d.property; omega)) =
+        BlincsSpec.wotsChainWalk p_bytes l pos c (init c) 0 4)
+    (hwd_2 : ∀ (m : Nat) (hm : m < 5), let c := (b2.val[7 + m]'(by have h : b2.val.length = 12 := b2.property; omega)).val
+      bytesToList (w_d.val[6 + m]'(by have h : w_d.val.length = 22 := w_d.property; omega)) =
+        BlincsSpec.wotsChainWalk p_bytes l pos c (init c) 2 2)
+    (hwd_1 : ∀ (n : Nat) (hn : n < 11), let c := (b1.val[2 + n]'(by have h : b1.val.length = 14 := b1.property; omega)).val
+      bytesToList (w_d.val[11 + n]'(by have h : w_d.val.length = 22 := w_d.property; omega)) =
+        BlincsSpec.wotsChainWalk p_bytes l pos c (init c) 3 1)
+    (he_3 : ∀ (j : Nat) (hj : j < 9), let c := (b3.val[j]'(by have h : b3.val.length = 9 := b3.property; omega)).val
+      bytesToList (ends.val[c]'(by have h : ends.val.length = 64 := ends.property; have := hlt64 c (mem_3of4 (array_u8_mem_map b3 j (by have h : b3.val.length = 9 := b3.property; omega))); omega)) =
+        BlincsSpec.wotsChainWalk p_bytes l pos c (init c) 1 3)
+    (he_2lo : ∀ (k : Nat) (hk : k < 7), let c := (b2.val[k]'(by have h : b2.val.length = 12 := b2.property; omega)).val
+      bytesToList (ends.val[c]'(by have h : ends.val.length = 64 := ends.property; have := hlt64 c (mem_2of4 (array_u8_mem_map b2 k (by have h : b2.val.length = 12 := b2.property; omega))); omega)) =
+        BlincsSpec.wotsChainWalk p_bytes l pos c (init c) 2 2)
+    (he_1lo : ∀ (n : Nat) (hn : n < 2), let c := (b1.val[n]'(by have h : b1.val.length = 14 := b1.property; omega)).val
+      bytesToList (ends.val[c]'(by have h : ends.val.length = 64 := ends.property; have := hlt64 c (mem_1of4 (array_u8_mem_map b1 n (by have h : b1.val.length = 14 := b1.property; omega))); omega)) =
+        BlincsSpec.wotsChainWalk p_bytes l pos c (init c) 3 1)
+    (he_pres : ∀ (c : Nat) (hc : c < 64), c ∉ b3.val.map u8Val → c ∉ b2.val.map u8Val →
+      c ≠ (b1.val[0]'(by have h : b1.val.length = 14 := b1.property; omega)).val →
+      c ≠ (b1.val[1]'(by have h : b1.val.length = 14 := b1.property; omega)).val →
+      bytesToList (ends.val[c]'(by have h : ends.val.length = 64 := ends.property; omega)) = init c) :
+    verified_path.scatter_wave4 ends b4 b2 b1 w_d last_c last_out ⦃ ends4 =>
+      ∀ (c : Nat) (hc : c < 64),
+        let v := if c ∈ b4.val.map u8Val then 4 else if c ∈ b3.val.map u8Val then 3
+                 else if c ∈ b2.val.map u8Val then 2 else if c ∈ b1.val.map u8Val then 1 else 0
+        bytesToList (ends4.val[c]'(by have h : ends4.val.length = 64 := ends4.property; omega)) =
+          BlincsSpec.wotsChainWalk p_bytes l pos c (init c) (4 - v) v ⦄ := by
+  have hb4_len : b4.val.length = 6 := b4.property
+  have hb3_len : b3.val.length = 9 := b3.property
+  have hb2_len : b2.val.length = 12 := b2.property
+  have hb1_len : b1.val.length = 14 := b1.property
+  have hb4_lt : ∀ (i : Nat) (hi : i < 6), (b4.val[i]'(by omega)).val < 64 :=
+    fun i hi => hlt64 _ (mem_4of4 (array_u8_mem_map b4 i (by omega)))
+  have hb3_lt : ∀ (j : Nat) (hj : j < 9), (b3.val[j]'(by omega)).val < 64 :=
+    fun j hj => hlt64 _ (mem_3of4 (array_u8_mem_map b3 j (by omega)))
+  have hb2_lt : ∀ (k : Nat) (hk : k < 12), (b2.val[k]'(by omega)).val < 64 :=
+    fun k hk => hlt64 _ (mem_2of4 (array_u8_mem_map b2 k (by omega)))
+  have hb1_lt : ∀ (n : Nat) (hn : n < 14), (b1.val[n]'(by omega)).val < 64 :=
+    fun n hn => hlt64 _ (mem_1of4 (array_u8_mem_map b1 n (by omega)))
+  have hnd_432 := (List.nodup_append.mp hnodup).1
+  have hnd_43 := (List.nodup_append.mp hnd_432).1
+  have hnd_b4 : (b4.val.map u8Val).Nodup := (List.nodup_append.mp hnd_43).1
+  have hnd_b2 : (b2.val.map u8Val).Nodup := (List.nodup_append.mp hnd_432).2.1
+  have hnd_b1 : (b1.val.map u8Val).Nodup := (List.nodup_append.mp hnodup).2.1
+  have hdisj_4_2 : ∀ x ∈ b4.val.map u8Val, x ∉ b2.val.map u8Val := fun x hx4 hx2 =>
+    (List.nodup_append.mp hnd_432).2.2 x (List.mem_append_left _ hx4) x hx2 rfl
+  have hdisj_4_1 : ∀ x ∈ b4.val.map u8Val, x ∉ b1.val.map u8Val := fun x hx4 hx1 =>
+    (List.nodup_append.mp hnodup).2.2 x (List.mem_append_left _ (List.mem_append_left _ hx4)) x hx1 rfl
+  have hdisj_3_2 : ∀ x ∈ b3.val.map u8Val, x ∉ b2.val.map u8Val := fun x hx3 hx2 =>
+    (List.nodup_append.mp hnd_432).2.2 x (List.mem_append_right _ hx3) x hx2 rfl
+  have hdisj_3_1 : ∀ x ∈ b3.val.map u8Val, x ∉ b1.val.map u8Val := fun x hx3 hx1 =>
+    (List.nodup_append.mp hnodup).2.2 x (List.mem_append_left _ (List.mem_append_right _ hx3)) x hx1 rfl
+  have hdisj_2_1 : ∀ x ∈ b2.val.map u8Val, x ∉ b1.val.map u8Val := fun x hx2 hx1 =>
+    (List.nodup_append.mp hnodup).2.2 x (List.mem_append_right _ hx2) x hx1 rfl
+  have hlc_lt : last_c.val < 64 := by rw [hlast_c]; exact hb1_lt 13 (by decide)
+  unfold verified_path.scatter_wave4
+  step with scatter_wave4_loop0_spec b4 ends w_d hb4_lt hnd_b4 as ⟨ends1, he1_4, he1_pres⟩
+  step with scatter_wave4_loop1_spec b2 ends1 w_d hb2_lt hnd_b2 as ⟨ends2, he2_2, he2_pres⟩
+  step with scatter_wave4_loop2_spec b1 ends2 w_d hb1_lt hnd_b1 as ⟨ends3, he3_1, he3_pres⟩
+  step as ⟨last_u2, hlast_u2⟩; have hlu2_v : last_u2.val = last_c.val := by rw [hlast_u2]; exact u8_cast_usize_val last_c
+  step as ⟨ends4, hends4⟩
+  rename_i c hc
+  by_cases hc4 : c ∈ b4.val.map u8Val
+  · simp only [hc4, ↓reduceIte]
+    rcases (array_u8_mem_iff_exists b4 c).mp hc4 with ⟨i, hi, rfl⟩; change i < 6 at hi
+    have hm4 := array_u8_mem_map b4 i (by omega)
+    have hne_last : last_u2.val ≠ (b4.val[i]'(by omega)).val := fun heq =>
+      hdisj_4_1 _ hm4 ((hlu2_v.symm.trans heq) ▸ hlast_c ▸ array_u8_mem_map b1 13 (by omega))
+    have hne_1 : ∀ n (hn : n < 11), (b4.val[i]'(by omega)).val ≠ (b1.val[2 + n]'(by omega)).val := fun n hn heq =>
+      hdisj_4_1 _ hm4 (heq ▸ array_u8_mem_map b1 (2 + n) (by omega))
+    have hne_2 : ∀ m (hm : m < 5), (b4.val[i]'(by omega)).val ≠ (b2.val[7 + m]'(by omega)).val := fun m hm heq =>
+      hdisj_4_2 _ hm4 (heq ▸ array_u8_mem_map b2 (7 + m) (by omega))
+    rw [hends4, array_set_get_ne _ _ _ _ _ hne_last, he3_pres _ (hb4_lt i hi) hne_1, he2_pres _ (hb4_lt i hi) hne_2, he1_4 i hi]
+    exact hwd_4 i hi
+  · simp only [hc4, ↓reduceIte]
+    by_cases hc3 : c ∈ b3.val.map u8Val
+    · simp only [hc3, ↓reduceIte]
+      rcases (array_u8_mem_iff_exists b3 c).mp hc3 with ⟨j, hj, rfl⟩; change j < 9 at hj
+      have hm3 := array_u8_mem_map b3 j (by omega)
+      have hne_last : last_u2.val ≠ (b3.val[j]'(by omega)).val := fun heq =>
+        hdisj_3_1 _ hm3 ((hlu2_v.symm.trans heq) ▸ hlast_c ▸ array_u8_mem_map b1 13 (by omega))
+      have hne_1 : ∀ n (hn : n < 11), (b3.val[j]'(by omega)).val ≠ (b1.val[2 + n]'(by omega)).val := fun n hn heq =>
+        hdisj_3_1 _ hm3 (heq ▸ array_u8_mem_map b1 (2 + n) (by omega))
+      have hne_2 : ∀ m (hm : m < 5), (b3.val[j]'(by omega)).val ≠ (b2.val[7 + m]'(by omega)).val := fun m hm heq =>
+        hdisj_3_2 _ hm3 (heq ▸ array_u8_mem_map b2 (7 + m) (by omega))
+      rw [hends4, array_set_get_ne _ _ _ _ _ hne_last, he3_pres _ (hb3_lt j hj) hne_1, he2_pres _ (hb3_lt j hj) hne_2, he1_pres _ (hb3_lt j hj) hc4]
+      exact he_3 j hj
+    · simp only [hc3, ↓reduceIte]
+      by_cases hc2 : c ∈ b2.val.map u8Val
+      · simp only [hc2, ↓reduceIte]
+        rcases (array_u8_mem_iff_exists b2 c).mp hc2 with ⟨k, hk, rfl⟩; change k < 12 at hk
+        have hm2 := array_u8_mem_map b2 k (by omega)
+        have hne_last : last_u2.val ≠ (b2.val[k]'(by omega)).val := fun heq =>
+          hdisj_2_1 _ hm2 ((hlu2_v.symm.trans heq) ▸ hlast_c ▸ array_u8_mem_map b1 13 (by omega))
+        have hne_1 : ∀ n (hn : n < 11), (b2.val[k]'(by omega)).val ≠ (b1.val[2 + n]'(by omega)).val := fun n hn heq =>
+          hdisj_2_1 _ hm2 (heq ▸ array_u8_mem_map b1 (2 + n) (by omega))
+        by_cases hk7 : k < 7
+        · have hne_2 : ∀ m (hm : m < 5), (b2.val[k]'(by omega)).val ≠ (b2.val[7 + m]'(by omega)).val := fun m hm =>
+            array_u8_nodup_ne b2 hnd_b2 k (7 + m) (by omega) (by omega) (by omega)
+          rw [hends4, array_set_get_ne _ _ _ _ _ hne_last, he3_pres _ (hb2_lt k hk) hne_1, he2_pres _ (hb2_lt k hk) hne_2, he1_pres _ (hb2_lt k hk) hc4]
+          exact he_2lo k hk7
+        · have hm : k - 7 < 5 := by omega
+          have hk_eq : k = 7 + (k - 7) := by omega
+          have hc_eq : (b2.val[k]'(by omega)).val = (b2.val[7 + (k - 7)]'(by omega)).val :=
+            congrArg UScalar.val (list_get_eq_of_idx b2.val hk_eq _ _)
+          rw [hends4, array_set_get_ne _ _ _ _ _ hne_last, he3_pres _ (hb2_lt k hk) hne_1,
+              list_get_eq_of_idx ends2.val hc_eq _ (by have h : ends2.val.length = 64 := ends2.property; have := hb2_lt (7 + (k - 7)) (by omega); omega),
+              he2_2 (k - 7) hm]
+          have hgoal := hwd_2 (k - 7) hm; dsimp only at hgoal; rw [hc_eq]; exact hgoal
+      · simp only [hc2, ↓reduceIte]
+        by_cases hc1 : c ∈ b1.val.map u8Val
+        · simp only [hc1, ↓reduceIte]
+          rcases (array_u8_mem_iff_exists b1 c).mp hc1 with ⟨n, hn, rfl⟩; change n < 14 at hn
+          by_cases hn2 : n < 2
+          · have hne_last : last_u2.val ≠ (b1.val[n]'(by omega)).val := by
+              rw [hlu2_v, hlast_c]; exact array_u8_nodup_ne b1 hnd_b1 13 n (by omega) (by omega) (by omega)
+            have hne_1 : ∀ t (ht : t < 11), (b1.val[n]'(by omega)).val ≠ (b1.val[2 + t]'(by omega)).val := fun t ht =>
+              array_u8_nodup_ne b1 hnd_b1 n (2 + t) (by omega) (by omega) (by omega)
+            have hne_2 : ∀ m (hm : m < 5), (b1.val[n]'(by omega)).val ≠ (b2.val[7 + m]'(by omega)).val := fun m hm heq =>
+              hdisj_2_1 _ (array_u8_mem_map b2 (7 + m) (by omega)) (heq ▸ array_u8_mem_map b1 n (by omega))
+            rw [hends4, array_set_get_ne _ _ _ _ _ hne_last, he3_pres _ (hb1_lt n hn) hne_1, he2_pres _ (hb1_lt n hn) hne_2, he1_pres _ (hb1_lt n hn) hc4]
+            exact he_1lo n hn2
+          · by_cases hn13 : n = 13
+            · subst hn13
+              have hceq : (b1.val[13]'(by omega)).val = last_u2.val := by rw [hlu2_v, hlast_c]
+              rw [hends4, array_set_get_eq ends3 last_u2 last_out _ hceq, hlast_out, hlast_c]
+            · have hne_last : last_u2.val ≠ (b1.val[n]'(by omega)).val := by
+                rw [hlu2_v, hlast_c]; exact array_u8_nodup_ne b1 hnd_b1 13 n (by omega) (by omega) (by omega)
+              have ht : n - 2 < 11 := by omega
+              have hn_eq : n = 2 + (n - 2) := by omega
+              have hc_eq : (b1.val[n]'(by omega)).val = (b1.val[2 + (n - 2)]'(by omega)).val :=
+                congrArg UScalar.val (list_get_eq_of_idx b1.val hn_eq _ _)
+              rw [hends4, array_set_get_ne _ _ _ _ _ hne_last,
+                  list_get_eq_of_idx ends3.val hc_eq _ (by have h : ends3.val.length = 64 := ends3.property; have := hb1_lt (2 + (n - 2)) (by omega); omega),
+                  he3_1 (n - 2) ht]
+              have hgoal := hwd_1 (n - 2) ht; dsimp only at hgoal; rw [hc_eq]; exact hgoal
+        · simp only [hc1, ↓reduceIte]
+          have hne_last : last_u2.val ≠ c := fun heq =>
+            hc1 ((hlu2_v.symm.trans heq) ▸ hlast_c ▸ array_u8_mem_map b1 13 (by omega))
+          have hne_1 : ∀ n (hn : n < 11), c ≠ (b1.val[2 + n]'(by omega)).val := fun n hn heq =>
+            hc1 (heq ▸ array_u8_mem_map b1 (2 + n) (by omega))
+          have hne_2 : ∀ m (hm : m < 5), c ≠ (b2.val[7 + m]'(by omega)).val := fun m hm heq =>
+            hc2 (heq ▸ array_u8_mem_map b2 (7 + m) (by omega))
+          rw [hends4, array_set_get_ne _ _ _ _ _ hne_last, he3_pres c hc hne_1, he2_pres c hc hne_2, he1_pres c hc hc4]
+          exact he_pres c hc hc3 hc2 (fun heq => hc1 (heq ▸ array_u8_mem_map b1 0 (by omega))) (fun heq => hc1 (heq ▸ array_u8_mem_map b1 1 (by omega)))
+
+private theorem wots_wave4_spec {T : Type _} (B : blincs_verify_kernels.VerifyBackend T)
+    (hB : VerifyBackendSound B) (p : Array Std.U8 32#usize) (ch_base : Std.U64)
+    (l pos : Nat) (hbase : ch_base.val = BlincsSpec.tWotsChain l pos 0 0)
+    (b4 : Array Std.U8 6#usize) (b3 : Array Std.U8 9#usize)
+    (b2 : Array Std.U8 12#usize) (b1 : Array Std.U8 14#usize)
+    (ends : Array (Array Std.U8 16#usize) 64#usize) (w_c : Array (Array Std.U8 16#usize) 22#usize)
+    (init : Nat → List UInt8)
+    (hnodup : (b4.val.map u8Val ++ b3.val.map u8Val ++ b2.val.map u8Val ++ b1.val.map u8Val).Nodup)
+    (hlt64 : ∀ c ∈ b4.val.map u8Val ++ b3.val.map u8Val ++ b2.val.map u8Val ++ b1.val.map u8Val, c < 64)
+    (hwc_4 : ∀ i (hi : i < 6), let c := (b4.val[i]'(by have h : b4.val.length = 6 := b4.property; omega)).val
+      bytesToList (w_c.val[i]'(by have h : w_c.val.length = 22 := w_c.property; omega)) =
+        BlincsSpec.wotsChainWalk (bytesToList p) l pos c (init c) 0 3)
+    (he_3 : ∀ j (hj : j < 9), let c := (b3.val[j]'(by have h : b3.val.length = 9 := b3.property; omega)).val
+      bytesToList (ends.val[c]'(by have h : ends.val.length = 64 := ends.property; have := hlt64 c (mem_3of4 (array_u8_mem_map b3 j (by have h : b3.val.length = 9 := b3.property; omega))); omega)) =
+        BlincsSpec.wotsChainWalk (bytesToList p) l pos c (init c) 1 3)
+    (he_2lo : ∀ k (hk : k < 7), let c := (b2.val[k]'(by have h : b2.val.length = 12 := b2.property; omega)).val
+      bytesToList (ends.val[c]'(by have h : ends.val.length = 64 := ends.property; have := hlt64 c (mem_2of4 (array_u8_mem_map b2 k (by have h : b2.val.length = 12 := b2.property; omega))); omega)) =
+        BlincsSpec.wotsChainWalk (bytesToList p) l pos c (init c) 2 2)
+    (he_2hi : ∀ m (hm : m < 5), let c := (b2.val[7 + m]'(by have h : b2.val.length = 12 := b2.property; omega)).val
+      bytesToList (ends.val[c]'(by have h : ends.val.length = 64 := ends.property; have := hlt64 c (mem_2of4 (array_u8_mem_map b2 (7 + m) (by have h : b2.val.length = 12 := b2.property; omega))); omega)) =
+        BlincsSpec.wotsChainWalk (bytesToList p) l pos c (init c) 2 1)
+    (he_1lo : ∀ n (hn : n < 2), let c := (b1.val[n]'(by have h : b1.val.length = 14 := b1.property; omega)).val
+      bytesToList (ends.val[c]'(by have h : ends.val.length = 64 := ends.property; have := hlt64 c (mem_1of4 (array_u8_mem_map b1 n (by have h : b1.val.length = 14 := b1.property; omega))); omega)) =
+        BlincsSpec.wotsChainWalk (bytesToList p) l pos c (init c) 3 1)
+    (he_pres : ∀ c (hc : c < 64), c ∉ b3.val.map u8Val → c ∉ b2.val.map u8Val →
+      c ≠ (b1.val[0]'(by have h : b1.val.length = 14 := b1.property; omega)).val →
+      c ≠ (b1.val[1]'(by have h : b1.val.length = 14 := b1.property; omega)).val →
+      bytesToList (ends.val[c]'(by have h : ends.val.length = 64 := ends.property; omega)) = init c) :
+    verified_path.wots_wave4 B p ch_base b4 b2 b1 ends w_c ⦃ ends4 =>
+      ∀ c (hc : c < 64),
+        let v := if c ∈ b4.val.map u8Val then 4 else if c ∈ b3.val.map u8Val then 3
+                 else if c ∈ b2.val.map u8Val then 2 else if c ∈ b1.val.map u8Val then 1 else 0
+        bytesToList (ends4.val[c]'(by have h : ends4.val.length = 64 := ends4.property; omega)) =
+          BlincsSpec.wotsChainWalk (bytesToList p) l pos c (init c) (4 - v) v ⦄ := by
+  have hb4_lt : ∀ i (hi : i < 6), (b4.val[i]'(by have h : b4.val.length = 6 := b4.property; omega)).val < 64 :=
+    fun i hi => hlt64 _ (mem_4of4 (array_u8_mem_map b4 i (by have h : b4.val.length = 6 := b4.property; omega)))
+  have hb2_lt : ∀ k (hk : k < 12), (b2.val[k]'(by have h : b2.val.length = 12 := b2.property; omega)).val < 64 :=
+    fun k hk => hlt64 _ (mem_2of4 (array_u8_mem_map b2 k (by have h : b2.val.length = 12 := b2.property; omega)))
+  have hb1_lt : ∀ n (hn : n < 14), (b1.val[n]'(by have h : b1.val.length = 14 := b1.property; omega)).val < 64 :=
+    fun n hn => hlt64 _ (mem_1of4 (array_u8_mem_map b1 n (by have h : b1.val.length = 14 := b1.property; omega)))
+  have hnd_b1 : (b1.val.map u8Val).Nodup := (List.nodup_append.mp hnodup).2.1
+  have hdisj_3_1 : ∀ x ∈ b3.val.map u8Val, x ∉ b1.val.map u8Val := fun x hx3 hx1 =>
+    (List.nodup_append.mp hnodup).2.2 x (List.mem_append_left _ (List.mem_append_right _ hx3)) x hx1 rfl
+  have hdisj_2_1 : ∀ x ∈ b2.val.map u8Val, x ∉ b1.val.map u8Val := fun x hx2 hx1 =>
+    (List.nodup_append.mp hnodup).2.2 x (List.mem_append_right _ hx2) x hx1 rfl
+  have he_1hi : ∀ n (hn : n < 11), let c := (b1.val[2 + n]'(by have h : b1.val.length = 14 := b1.property; omega)).val
+      bytesToList (ends.val[c]'(by have h : ends.val.length = 64 := ends.property; have := hb1_lt (2 + n) (by omega); omega)) = init c := by
+    intro n hn; dsimp only
+    have hm1 := array_u8_mem_map b1 (2 + n) (by have h : b1.val.length = 14 := b1.property; omega)
+    exact he_pres _ (hb1_lt (2 + n) (by omega)) (fun h3 => hdisj_3_1 _ h3 hm1) (fun h2 => hdisj_2_1 _ h2 hm1)
+      (array_u8_nodup_ne b1 hnd_b1 (2 + n) 0 (by have h : b1.val.length = 14 := b1.property; omega) (by have h : b1.val.length = 14 := b1.property; omega) (by omega))
+      (array_u8_nodup_ne b1 hnd_b1 (2 + n) 1 (by have h : b1.val.length = 14 := b1.property; omega) (by have h : b1.val.length = 14 := b1.property; omega) (by omega))
+  unfold verified_path.wots_wave4
+  apply wots_wave4_prep B hB p ch_base l pos hbase b4 b2 b1 ends w_c init hb4_lt hb2_lt hb1_lt hwc_4 he_2hi he_1hi
+  intro w_d hwd_4 hwd_2 hwd_1
+  step as ⟨last_c, hlast_c⟩; step as ⟨last_u, hlast_u⟩
+  have hlu_v : last_u.val = last_c.val := by rw [hlast_u]; exact u8_cast_usize_val last_c
+  have hlc_lt : last_c.val < 64 := by rw [hlast_c]; exact hb1_lt 13 (by decide)
+  step as ⟨last_in, hlast_in⟩
+  step with rust_wots_ctr_spec ch_base last_c 3#u8 l pos hbase hlc_lt (by decide) as ⟨last_ctr, hlast_ctr⟩
+  step with hB.thash16_in16_spec p last_in last_ctr as ⟨last_out, hlast_out⟩
+  have hlo_spec : bytesToList last_out = BlincsSpec.wotsChainWalk (bytesToList p) l pos last_c.val (init last_c.val) 3 1 := by
+    have hm13 := array_u8_mem_map b1 13 (by have h : b1.val.length = 14 := b1.property; omega)
+    have hli : bytesToList last_in = init last_c.val := by
+      rw [hlast_in, list_get_eq_of_idx ends.val hlu_v _ (by have h : ends.val.length = 64 := ends.property; omega)]
+      exact he_pres last_c.val hlc_lt (fun h3 => hdisj_3_1 _ h3 (hlast_c ▸ hm13)) (fun h2 => hdisj_2_1 _ h2 (hlast_c ▸ hm13))
+        (by rw [hlast_c]; exact array_u8_nodup_ne b1 hnd_b1 13 0 (by have h : b1.val.length = 14 := b1.property; omega) (by have h : b1.val.length = 14 := b1.property; omega) (by decide))
+        (by rw [hlast_c]; exact array_u8_nodup_ne b1 hnd_b1 13 1 (by have h : b1.val.length = 14 := b1.property; omega) (by have h : b1.val.length = 14 := b1.property; omega) (by decide))
+    rw [hlast_out, hli, hlast_ctr]; exact wotsChainWalk_snoc (bytesToList p) l pos _ _ 3 0
+  exact scatter_wave4_spec (bytesToList p) l pos b4 b3 b2 b1 ends w_d last_c last_out init hnodup hlt64 hlast_c hlo_spec hwd_4 hwd_2 hwd_1 he_3 he_2lo he_1lo he_pres
+
+theorem rust_wots_verify_pk_with_spec {T : Type _} (B : blincs_verify_kernels.VerifyBackend T)
+    (hB : VerifyBackendSound B) (p : Array Std.U8 32#usize) (digest : Array Std.U8 16#usize)
+    (sig : Slice Std.U8) (sig_off : Std.Usize) (layer : Std.U8) (pos : Std.U64)
+    (hsig : sig_off.val + 1024 ≤ sig.val.length) (hl : layer.val < 4) (hpos : pos.val < 2 ^ 46) :
+    verified_path.wots_verify_pk_with B p digest sig sig_off layer pos ⦃ out =>
+      bytesToList out = BlincsSpec.wotsVerifyPKSpec (bytesToList p) (bytesToList digest) (sliceToList sig) sig_off.val layer.val pos.val ⦄ := by
+  unfold verified_path.wots_verify_pk_with BlincsSpec.wotsVerifyPKSpec
+  have hmax := usize_max_ge; have hsig_max : sig.val.length ≤ Std.Usize.max := sig.property
+  have hload : verified_path.wots_verify_pk_with_loop sig sig_off
+      (Array.repeat 64#usize (Array.repeat 16#usize 0#u8)) 0#usize ⦃ ends1 =>
+        ∀ c (hc : c < 64), bytesToList (ends1.val[c]'(by have h : ends1.val.length = 64 := ends1.property; omega)) =
+          ((sliceToList sig).drop (sig_off.val + c * 16)).take 16 ⦄ := by
+    unfold verified_path.wots_verify_pk_with_loop
+    apply loop.spec_decr_nat
+      (inv := fun s => ∃ (hc : s.2.val ≤ 64), ∀ t (ht : t < s.2.val),
+        bytesToList (s.1.val[t]'(by have h : s.1.val.length = 64 := s.1.property; omega)) =
+          ((sliceToList sig).drop (sig_off.val + t * 16)).take 16)
+      (measure := fun s => 64 - s.2.val)
+    · intro ⟨e, c⟩ ⟨hc, hinv⟩; dsimp only at hc hinv; unfold verified_path.wots_verify_pk_with_loop.body
+      have hwl : shape.WOTS_LEN = 64#usize := by unfold shape.WOTS_LEN; rfl
+      have hN : shape.N = 16#usize := by unfold shape.N; rfl
+      rw [hwl, hN]
+      by_cases hlt : c < 64#usize
+      · simp only [hlt, ↓reduceIte]; have hcv : c.val < 64 := hlt
+        step as ⟨i, hi⟩; step as ⟨i1, hi1⟩
+        step with rust_read_node16_spec sig i1 (by omega) as ⟨a, ha⟩
+        step as ⟨e1, he1⟩; step as ⟨c1, hc1⟩
+        refine ⟨⟨by omega, ?_⟩, by omega⟩
+        intro t ht; by_cases htc : t = c.val
+        · subst htc; rw [he1, array_set_get_self, ha, hi1, hi]
+        · rw [he1, array_set_get_ne _ _ _ _ _ (by omega)]; exact hinv t (by omega)
+      · simp only [hlt, ↓reduceIte]; apply wp_ok; dsimp only
+        have hc64 : c.val = 64 := by have : ¬ (c.val < 64) := hlt; omega
+        exact fun t ht => hinv t (by omega)
+    · exact ⟨Nat.zero_le _, fun t ht => absurd ht (Nat.not_lt_zero t)⟩
+  step with hload as ⟨ends1, hends1⟩
+  step with BlincsCodingProof.rust_wots_mt_buckets_spec digest as ⟨b4, b3, b2, b1, hb⟩
+  rcases hb with ⟨hb4_eq, hb3_eq, hb2_eq, hb1_eq, hnd_s, hlt_s⟩
+  have hnd : (b4.val.map u8Val ++ b3.val.map u8Val ++ b2.val.map u8Val ++ b1.val.map u8Val).Nodup := by
+    change (b4.val.map (fun b => b.val) ++ b3.val.map (fun b => b.val) ++ b2.val.map (fun b => b.val) ++ b1.val.map (fun b => b.val)).Nodup
+    rw [hb4_eq, hb3_eq, hb2_eq, hb1_eq]; exact hnd_s
+  have hlt64 : ∀ c ∈ b4.val.map u8Val ++ b3.val.map u8Val ++ b2.val.map u8Val ++ b1.val.map u8Val, c < 64 := by
+    intro c hc; change c ∈ b4.val.map (fun b => b.val) ++ b3.val.map (fun b => b.val) ++ b2.val.map (fun b => b.val) ++ b1.val.map (fun b => b.val) at hc
+    rw [hb4_eq, hb3_eq, hb2_eq, hb1_eq] at hc; exact hlt_s c hc
+  step with BlincsShapeProof.rust_shape_t_wots_chain_spec layer pos 0#u8 0#u8 hl hpos (by decide) (by decide) as ⟨ch_base, hch_base_u64⟩
+  have hch_base : ch_base.val = BlincsSpec.tWotsChain layer.val pos.val 0 0 := by
+    have hlt64_t : BlincsSpec.tWotsChain layer.val pos.val 0 0 < 2 ^ 64 := by
+      unfold BlincsSpec.tWotsChain BlincsSpec.hi6 BlincsSpec.lo40
+      have hp : pos.val / 2 ^ 40 < 2 ^ 6 := by
+        apply Nat.div_lt_of_lt_mul; rw [← Nat.pow_add]; exact hpos
+      have hmod : pos.val % 2 ^ 40 < 2 ^ 40 := Nat.mod_lt _ (Nat.two_pow_pos 40)
+      have h48 : (pos.val % 2 ^ 40) * 2 ^ 8 < 2 ^ 48 := by
+        calc (pos.val % 2 ^ 40) * 2 ^ 8 < 2 ^ 40 * 2 ^ 8 := Nat.mul_lt_mul_of_pos_right hmod (Nat.two_pow_pos 8)
+          _ = 2 ^ 48 := by rw [← Nat.pow_add]
+      have h51 : layer.val * 2 ^ 49 + (pos.val % 2 ^ 40) * 2 ^ 8 < 2 ^ 51 := by
+        calc layer.val * 2 ^ 49 + (pos.val % 2 ^ 40) * 2 ^ 8
+            < 3 * 2 ^ 49 + 2 ^ 48 := Nat.add_lt_add_of_le_of_lt (Nat.mul_le_mul_right _ (Nat.le_of_lt_succ hl)) h48
+          _ ≤ 3 * 2 ^ 49 + 2 ^ 49 := Nat.add_le_add_left (Nat.pow_le_pow_right (by decide) (by decide)) _
+          _ = 2 ^ 2 * 2 ^ 49 := by rw [show (2 ^ 2 : Nat) = 4 by decide, show (4 : Nat) = 3 + 1 by decide, Nat.add_mul, Nat.one_mul]
+          _ = 2 ^ 51 := by rw [← Nat.pow_add]
+      have h58 : 2 ^ 54 + layer.val * 2 ^ 49 + (pos.val % 2 ^ 40) * 2 ^ 8 < 2 ^ 58 := by
+        calc 2 ^ 54 + layer.val * 2 ^ 49 + (pos.val % 2 ^ 40) * 2 ^ 8
+            = 2 ^ 54 + (layer.val * 2 ^ 49 + (pos.val % 2 ^ 40) * 2 ^ 8) := Nat.add_assoc _ _ _
+          _ < 2 ^ 54 + 2 ^ 51 := Nat.add_lt_add_left h51 _
+          _ ≤ 2 ^ 54 + 2 ^ 54 := Nat.add_le_add_left (Nat.pow_le_pow_right (by decide) (by decide)) _
+          _ = 2 ^ 1 * 2 ^ 54 := by rw [show (2 ^ 1 : Nat) = 1 + 1 by decide, Nat.add_mul, Nat.one_mul]
+          _ = 2 ^ 55 := by rw [← Nat.pow_add]
+          _ ≤ 2 ^ 58 := Nat.pow_le_pow_right (by decide) (by decide)
+      calc pos.val / 2 ^ 40 * 2 ^ 58 + 2 ^ 54 + layer.val * 2 ^ 49 + (pos.val % 2 ^ 40) * 2 ^ 8 + 0 * 4 + 0
+          = pos.val / 2 ^ 40 * 2 ^ 58 + (2 ^ 54 + layer.val * 2 ^ 49 + (pos.val % 2 ^ 40) * 2 ^ 8) := by
+              rw [Nat.zero_mul, Nat.add_zero, Nat.add_assoc, Nat.add_assoc]; congr 1; rw [← Nat.add_assoc]
+        _ < (2 ^ 6 - 1) * 2 ^ 58 + 2 ^ 58 := Nat.add_lt_add_of_le_of_lt (Nat.mul_le_mul_right _ (Nat.le_sub_one_of_lt hp)) h58
+        _ = 2 ^ 6 * 2 ^ 58 := by rw [show (2 ^ 6 - 1 : Nat) * 2 ^ 58 + 2 ^ 58 = (2 ^ 6 - 1 + 1) * 2 ^ 58 by rw [Nat.add_mul, Nat.one_mul], show (2 ^ 6 - 1 + 1 : Nat) = 2 ^ 6 by decide]
+        _ = 2 ^ 64 := by rw [← Nat.pow_add]
+    have hnat := congrArg UInt64.toNat hch_base_u64
+    have hlhs : (u64ToUInt64 ch_base).toNat = ch_base.val := rfl
+    have hrhs : (UInt64.ofNat (BlincsSpec.tWotsChain layer.val pos.val 0 0)).toNat =
+        BlincsSpec.tWotsChain layer.val pos.val 0 0 % 2 ^ 64 :=
+      BitVec.toNat_ofNat (BlincsSpec.tWotsChain layer.val pos.val 0 0) 64
+    rw [hlhs, hrhs, Nat.mod_eq_of_lt hlt64_t] at hnat; exact hnat
+  let init : Nat → List UInt8 := fun c => ((sliceToList sig).drop (sig_off.val + c * 16)).take 16
+  step with wots_wave12_spec B hB p ch_base layer.val pos.val hch_base b4 b3 b2 b1 ends1 init hends1 hnd hlt64
+    as ⟨ends11, w_a, h12⟩
+  rcases h12 with ⟨hwa_4, hwa_3, he11_2, he11_1, he11_pres⟩
+  step with wots_wave3_spec B hB p ch_base layer.val pos.val hch_base b4 b3 b2 b1 ends11 w_a init hnd hlt64 hwa_4 hwa_3 he11_2 he11_1 he11_pres
+    as ⟨ends2, w_c, h3⟩
+  rcases h3 with ⟨hwc_4, he2_3, he2_2lo, he2_2hi, he2_1lo, he2_pres⟩
+  step with wots_wave4_spec B hB p ch_base layer.val pos.val hch_base b4 b3 b2 b1 ends2 w_c init hnd hlt64 hwc_4 he2_3 he2_2lo he2_2hi he2_1lo he2_pres
+    as ⟨ends3, hends3⟩
+  step with rust_quadfold64_with_spec B hB p layer pos hl hpos ends3 as ⟨out, hout⟩
+  rw [hout]
+  have hfn : ∀ c (hc : c < 64), bytesToList (ends3.val[c]'(by have h : ends3.val.length = 64 := ends3.property; omega)) =
+      BlincsSpec.wotsChainWalk (bytesToList p) layer.val pos.val c (init c) (4 - BlincsSpec.wotsDigitsSpec (bytesToList digest) c) (BlincsSpec.wotsDigitsSpec (bytesToList digest) c) := by
+    intro c hc
+    have hdig : BlincsSpec.wotsDigitsSpec (bytesToList digest) c =
+        (if c ∈ b4.val.map u8Val then 4 else if c ∈ b3.val.map u8Val then 3
+         else if c ∈ b2.val.map u8Val then 2 else if c ∈ b1.val.map u8Val then 1 else 0) := by
+      unfold BlincsSpec.wotsDigitsSpec
+      generalize hwb : BlincsSpec.wotsBucketsSpec (bytesToList digest) = wb
+      rcases wb with ⟨s4, s3, s2, s1⟩
+      dsimp only
+      rw [hwb] at hb4_eq hb3_eq hb2_eq hb1_eq
+      dsimp only at hb4_eq hb3_eq hb2_eq hb1_eq
+      change (if c ∈ s4 then 4 else if c ∈ s3 then 3 else if c ∈ s2 then 2 else if c ∈ s1 then 1 else 0) =
+        (if c ∈ b4.val.map (fun b => b.val) then 4 else if c ∈ b3.val.map (fun b => b.val) then 3
+         else if c ∈ b2.val.map (fun b => b.val) then 2 else if c ∈ b1.val.map (fun b => b.val) then 1 else 0)
+      rw [hb4_eq, hb3_eq, hb2_eq, hb1_eq]
+    rw [hdig]; exact hends3 c hc
+  have hcongr : ∀ (f g : Nat → List UInt8), (∀ c, c < 64 → f c = g c) →
+      BlincsSpec.quadFold64Spec (bytesToList p) layer.val pos.val f =
+      BlincsSpec.quadFold64Spec (bytesToList p) layer.val pos.val g := by
+    intro f g hfg; unfold BlincsSpec.quadFold64Spec; dsimp only
+    have hq : ∀ q, q < 16 → f (4 * q) ++ f (4 * q + 1) ++ f (4 * q + 2) ++ f (4 * q + 3) =
+        g (4 * q) ++ g (4 * q + 1) ++ g (4 * q + 2) ++ g (4 * q + 3) := fun q hq => by
+      rw [hfg (4 * q) (by omega), hfg (4 * q + 1) (by omega), hfg (4 * q + 2) (by omega), hfg (4 * q + 3) (by omega)]
+    rw [hq 0 (by decide), hq 1 (by decide), hq 2 (by decide), hq 3 (by decide),
+        hq 4 (by decide), hq 5 (by decide), hq 6 (by decide), hq 7 (by decide),
+        hq 8 (by decide), hq 9 (by decide), hq 10 (by decide), hq 11 (by decide),
+        hq 12 (by decide), hq 13 (by decide), hq 14 (by decide), hq 15 (by decide)]
+  apply hcongr; intro c hc; simp only [hc, ↓reduceDIte]; exact hfn c hc
+
+-- ========================================================================== --
+-- 4. End-to-End Hypertree Reconstruction & Top-Level `VerifyingKey.verify`   --
+-- ========================================================================== --
+
+private def sumHeightsPrefix (s : shape.Shape) (l : Nat) : Nat :=
+  (if 0 < l then (s.heights.val[0]'(by rw [s.heights.property]; decide)).val else 0) +
+  (if 1 < l then (s.heights.val[1]'(by rw [s.heights.property]; decide)).val else 0) +
+  (if 2 < l then (s.heights.val[2]'(by rw [s.heights.property]; decide)).val else 0) +
+  (if 3 < l then (s.heights.val[3]'(by rw [s.heights.property]; decide)).val else 0)
+
+private theorem sumHeightsPrefix_step (s : shape.Shape) (l : Nat) (hl : l < 4) :
+    sumHeightsPrefix s (l + 1) =
+      sumHeightsPrefix s l + (s.heights.val[l]'(by rw [s.heights.property]; exact hl)).val := by
+  unfold sumHeightsPrefix
+  rcases (show l = 0 ∨ l = 1 ∨ l = 2 ∨ l = 3 by omega) with rfl | rfl | rfl | rfl <;> simp
+
+private theorem sumHeightsPrefix_mono (s : shape.Shape) (a b : Nat) (h : a ≤ b) :
+    sumHeightsPrefix s a ≤ sumHeightsPrefix s b := by
+  unfold sumHeightsPrefix
+  have h0 : (if 0 < a then (s.heights.val[0]'(by rw [s.heights.property]; decide)).val else 0) ≤
+            (if 0 < b then (s.heights.val[0]'(by rw [s.heights.property]; decide)).val else 0) := by split <;> split <;> omega
+  have h1 : (if 1 < a then (s.heights.val[1]'(by rw [s.heights.property]; decide)).val else 0) ≤
+            (if 1 < b then (s.heights.val[1]'(by rw [s.heights.property]; decide)).val else 0) := by split <;> split <;> omega
+  have h2 : (if 2 < a then (s.heights.val[2]'(by rw [s.heights.property]; decide)).val else 0) ≤
+            (if 2 < b then (s.heights.val[2]'(by rw [s.heights.property]; decide)).val else 0) := by split <;> split <;> omega
+  have h3 : (if 3 < a then (s.heights.val[3]'(by rw [s.heights.property]; decide)).val else 0) ≤
+            (if 3 < b then (s.heights.val[3]'(by rw [s.heights.property]; decide)).val else 0) := by split <;> split <;> omega
+  omega
+
+private theorem u64_shl_one_val (k : Std.U8) (hk : k.val < 64) :
+    (1#u64 <<< k) ⦃ r => r.val = 2 ^ k.val ⦄ := by
+  step as ⟨r, _, hr_bv⟩
+  have h := congrArg BitVec.toNat hr_bv
+  change r.val = (U64.bv 1#u64 <<< k.val).toNat at h
+  rw [h, BitVec.toNat_shiftLeft, show (U64.bv 1#u64).toNat = 1 by rfl, Nat.shiftLeft_eq, Nat.one_mul]
+  exact Nat.mod_eq_of_lt (Nat.pow_lt_pow_right (by decide) hk)
+
+private theorem u64_and_mask_val (x : Std.U64) (m : Std.U64) (k : Nat) (hm : m.val = 2 ^ k - 1) :
+    (x &&& m).val = x.val % 2 ^ k := by
+  change (x.bv &&& m.bv).toNat = x.val % 2 ^ k
+  rw [BitVec.toNat_and, show x.bv.toNat = x.val from rfl, show m.bv.toNat = m.val from rfl, hm]
+  exact Nat.and_two_pow_sub_one_eq_mod x.val k
+
+private theorem u64_shr_val (x : Std.U64) (k : Std.U8) (hk : k.val < 64) :
+    (x >>> k) ⦃ r => r.val = x.val / 2 ^ k.val ⦄ := by
+  step as ⟨r, hr_nat, _⟩
+  rw [hr_nat]; exact Nat.shiftRight_eq_div_pow x.val k.val
+
+private theorem u64_shl_mul_val (x : Std.U64) (k : Std.U8) (hk : k.val < 64)
+    (hlt : x.val * 2 ^ k.val < 2 ^ 64) :
+    (x <<< k) ⦃ r => r.val = x.val * 2 ^ k.val ⦄ := by
+  step as ⟨r, _, hr_bv⟩
+  have h := congrArg BitVec.toNat hr_bv
+  change r.val = (x.bv <<< k.val).toNat at h
+  rw [h, BitVec.toNat_shiftLeft, show x.bv.toNat = x.val from rfl, Nat.shiftLeft_eq, Nat.mod_eq_of_lt hlt]
+
+private theorem climbLayers_step (hdr : BlincsSpec.ParsedHeaderSpec) (sig : List UInt8)
+    (l : Nat) (cur : List UInt8) (rem off : Nat) (hlt : l < hdr.shape.d) :
+    BlincsSpec.reconstructRootSpec.climbLayers hdr sig l cur rem off =
+      let hl := hdr.shape.heights.getD l 0
+      let leaf := rem % (2 ^ hl)
+      let tree := rem / (2 ^ hl)
+      let pos := tree * (2 ^ hl) + leaf
+      let wpk := BlincsSpec.wotsVerifyPKSpec hdr.p cur sig off l pos
+      let rootL := BlincsSpec.walkHtPathSpec hdr.p wpk sig (off + 1024) l tree hl leaf
+      BlincsSpec.reconstructRootSpec.climbLayers hdr sig (l + 1) rootL tree (off + 1024 + hl * 16) := by
+  rw [BlincsSpec.reconstructRootSpec.climbLayers.eq_def]
+  have hge : ¬ (l ≥ hdr.shape.d) := Nat.not_le.mpr hlt
+  simp only [hge, ↓reduceIte]
+
+private theorem climbLayers_done (hdr : BlincsSpec.ParsedHeaderSpec) (sig : List UInt8)
+    (l : Nat) (cur : List UInt8) (rem off : Nat) (hge : l ≥ hdr.shape.d) :
+    BlincsSpec.reconstructRootSpec.climbLayers hdr sig l cur rem off = cur := by
+  rw [BlincsSpec.reconstructRootSpec.climbLayers.eq_def]
+  simp only [hge, ↓reduceIte]
+
+theorem rust_reconstruct_root_from_x_with_spec {T : Type _} (B : blincs_verify_kernels.VerifyBackend T)
+    (hB : VerifyBackendSound B) (hdr : verify_core.ParsedHeader) (x : Array Std.U8 32#usize)
+    (sig : Slice Std.U8) (hvalid : BlincsShapeProof.ParsedHeaderValid hdr)
+    (hsig_len : sig.val.length = (BlincsShapeProof.shapeToSpec hdr.shape).sigLen) :
+    verified_path.reconstruct_root_from_x_with B hdr x sig ⦃ root =>
+      bytesToList root = BlincsSpec.reconstructRootSpec
+        (BlincsShapeProof.parsedHeaderToSpec hdr) (bytesToList x) (sliceToList sig) ⦄ := by
+  have ⟨hsv, hehi_lt⟩ := hvalid
+  have ⟨hd1, hd4, htot8, htot46, hslots, htot_eq, _⟩ := hsv
+  have hmax := usize_max_ge
+  have hsig_le : sig.val.length ≤ 7200 := by
+    rw [hsig_len]; unfold BlincsSpec.ShapeSpec.sigLen BlincsSpec.ShapeSpec.headerLen BlincsShapeProof.shapeToSpec
+    cases hdr.shape.has_e_hi <;> simp <;> omega
+  have hsig_def : sig.val.length = (BlincsShapeProof.shapeToSpec hdr.shape).headerLen + 2288 +
+      hdr.shape.d.val * 1024 + hdr.shape.total_height.val * 16 := by
+    rw [hsig_len]; unfold BlincsSpec.ShapeSpec.sigLen BlincsShapeProof.shapeToSpec; simp
+  have hsum_d : sumHeightsPrefix hdr.shape hdr.shape.d.val = hdr.shape.total_height.val := htot_eq.symm
+  unfold verified_path.reconstruct_root_from_x_with BlincsSpec.reconstructRootSpec
+  step with BlincsCodingProof.rust_parse_selector_spec x hdr.shape hdr.e_hi hsv hehi_lt as ⟨xs, j, hxs_eq, hj_eq, hj_lt46, hxs_lt⟩
+  step with BlincsShapeProof.rust_shape_header_len_spec hdr.shape as ⟨off0, hoff0⟩
+  step with rust_verify_fors_with_spec B hB hdr.p j xs sig off0 hj_lt46 hxs_lt (by omega) as ⟨cur0, hcur0⟩
+  have hfa : shape.FORS_A.val = 12 := by unfold shape.FORS_A; rfl
+  have hfk : shape.FORS_K.val = 11 := by unfold shape.FORS_K; rfl
+  have hN : shape.N.val = 16 := by unfold shape.N; rfl
+  step as ⟨i_a, hi_a⟩; step as ⟨i_ka, hi_ka⟩; step as ⟨i_2288, hi_2288⟩; step as ⟨off1, hoff1⟩
+  have hi2288 : i_2288.val = 2288 := by rw [hi_2288, hi_ka, hi_a, hfa, hfk, hN]
+  step with BlincsShapeProof.rust_shape_layers_spec hdr.shape hsv as ⟨layers, hlayers⟩
+  have hcur0_spec : bytesToList cur0 = BlincsSpec.forsVerifyPKSpec (bytesToList hdr.p)
+      (BlincsSpec.parseSelectorSpec (bytesToList x) (BlincsShapeProof.shapeToSpec hdr.shape) hdr.e_hi.val).2
+      (BlincsSpec.parseSelectorSpec (bytesToList x) (BlincsShapeProof.shapeToSpec hdr.shape) hdr.e_hi.val).1
+      (sliceToList sig) (BlincsShapeProof.shapeToSpec hdr.shape).headerLen := by
+    rw [hcur0, hoff0, hj_eq]
+    have hxs' : List.map (fun w : Std.U16 => w.val) xs.val =
+        (BlincsSpec.parseSelectorSpec (bytesToList x) (BlincsShapeProof.shapeToSpec hdr.shape) hdr.e_hi.val).1 := hxs_eq
+    exact congrArg (fun xs' => BlincsSpec.forsVerifyPKSpec (bytesToList hdr.p) _ xs' _ _) hxs'
+  let hdrSpec := BlincsShapeProof.parsedHeaderToSpec hdr
+  let target := BlincsSpec.reconstructRootSpec.climbLayers hdrSpec (sliceToList sig) 0
+    (bytesToList cur0) j.val ((BlincsShapeProof.shapeToSpec hdr.shape).headerLen + 2288)
+  have hloop : verified_path.reconstruct_root_from_x_with_loop B hdr.shape hdr.p sig off1 cur0 j layers 0#usize ⦃ root =>
+      bytesToList root = target ⦄ := by
+    unfold verified_path.reconstruct_root_from_x_with_loop
+    apply loop.spec_decr_nat
+      (inv := fun s => ∃ (hl_le : s.2.2.2.val ≤ hdr.shape.d.val),
+        s.2.2.1.val < 2 ^ 46 ∧
+        s.1.val = (BlincsShapeProof.shapeToSpec hdr.shape).headerLen + 2288 +
+          s.2.2.2.val * 1024 + sumHeightsPrefix hdr.shape s.2.2.2.val * 16 ∧
+        BlincsSpec.reconstructRootSpec.climbLayers hdrSpec (sliceToList sig) s.2.2.2.val
+          (bytesToList s.2.1) s.2.2.1.val s.1.val = target)
+      (measure := fun s => hdr.shape.d.val - s.2.2.2.val)
+    · intro ⟨off, cur, rem, l⟩ ⟨hl_le, hrem_lt, hoff_eq, hclimb⟩
+      dsimp only at hl_le hrem_lt hoff_eq hclimb
+      unfold verified_path.reconstruct_root_from_x_with_loop.body
+      by_cases hlt : l < layers
+      · simp only [hlt, ↓reduceIte]
+        have hlv : l.val < hdr.shape.d.val := by have : l.val < layers.val := hlt; omega
+        have hlv4 : l.val < 4 := by omega
+        step with BlincsShapeProof.rust_shape_height_spec hdr.shape hsv l hlv4 as ⟨hl, hhl_eq⟩
+        have hslot_l := hslots l.val hlv4
+        simp only [hlv, ↓reduceIte] at hslot_l
+        have hhl_get : (BlincsShapeProof.shapeToSpec hdr.shape).heights.getD l.val 0 =
+            (hdr.shape.heights.val[l.val]'(by rw [hdr.shape.heights.property]; exact hlv4)).val := by
+          unfold BlincsShapeProof.shapeToSpec
+          rw [List.getD_eq_getElem _ _ (by simp [hdr.shape.heights.property]; exact hlv4), List.getElem_map]
+        have hhl1 : 1 ≤ hl.val := by rw [hhl_eq, hhl_get]; exact hslot_l.1
+        have hhl40 : hl.val ≤ 40 := by rw [hhl_eq, hhl_get]; exact hslot_l.2
+        have hhl64 : hl.val < 64 := by omega
+        step with u64_shl_one_val hl hhl64 as ⟨pow_hl, hpow_hl⟩
+        have hpow_ge1 : 1 ≤ pow_hl.val := by rw [hpow_hl]; exact Nat.one_le_two_pow
+        step as ⟨leaf_mask, hmask_val⟩
+        have hmask_eq : leaf_mask.val = 2 ^ hl.val - 1 := by
+          have : leaf_mask.val = pow_hl.val - 1 := by omega
+          rw [this, hpow_hl]
+        step as ⟨leaf, hleaf_def⟩
+        have hleaf_val : leaf.val = rem.val % 2 ^ hl.val := by
+          rw [hleaf_def]; exact u64_and_mask_val rem leaf_mask hl.val hmask_eq
+        have hleaf_lt : leaf.val < 2 ^ hl.val := by rw [hleaf_val]; exact Nat.mod_lt _ (Nat.two_pow_pos _)
+        step with u64_shr_val rem hl hhl64 as ⟨tree, htree_val⟩
+        have htree_lt_rem : tree.val ≤ rem.val := by rw [htree_val]; exact Nat.div_le_self _ _
+        have htree_lt46 : tree.val < 2 ^ 46 := Nat.lt_of_le_of_lt htree_lt_rem hrem_lt
+        have htree_mul_le : tree.val * 2 ^ hl.val ≤ rem.val := by
+          rw [htree_val, Nat.mul_comm]; exact Nat.mul_div_le _ _
+        have htree_mul_lt64 : tree.val * 2 ^ hl.val < 2 ^ 64 :=
+          Nat.lt_trans (Nat.lt_of_le_of_lt htree_mul_le hrem_lt) (Nat.pow_lt_pow_right (by decide) (by decide))
+        step with u64_shl_mul_val tree hl hhl64 htree_mul_lt64 as ⟨sh_tree, hsh_tree⟩
+        step as ⟨pos, hpos_def⟩
+        have hpos_val : pos.val = tree.val * 2 ^ hl.val + leaf.val := by
+          rw [hpos_def]
+          have hmod0 : sh_tree.val % 2 ^ hl.val = 0 := by rw [hsh_tree]; exact Nat.mul_mod_left _ _
+          rw [u64_or_low_eq sh_tree leaf hl.val hmod0 hleaf_lt, hsh_tree]
+        have hpos_eq_rem : pos.val = rem.val := by
+          rw [hpos_val, htree_val, hleaf_val, Nat.mul_comm]; exact Nat.div_add_mod rem.val (2 ^ hl.val)
+        have hpos_lt46 : pos.val < 2 ^ 46 := by rw [hpos_eq_rem]; exact hrem_lt
+        have htree_lt_sub : tree.val < 2 ^ (46 - hl.val) := by
+          rw [htree_val]; apply Nat.div_lt_of_lt_mul
+          rw [← Nat.pow_add, Nat.add_sub_of_le (by omega)]; exact hrem_lt
+        have htree_bd : (tree.val + 1) * 2 ^ hl.val ≤ 2 ^ 46 := by
+          calc (tree.val + 1) * 2 ^ hl.val ≤ 2 ^ (46 - hl.val) * 2 ^ hl.val := Nat.mul_le_mul_right _ htree_lt_sub
+            _ = 2 ^ 46 := by rw [← Nat.pow_add, Nat.sub_add_cancel (by omega)]
+        have hsum_next : sumHeightsPrefix hdr.shape (l.val + 1) = sumHeightsPrefix hdr.shape l.val + hl.val := by
+          rw [sumHeightsPrefix_step hdr.shape l.val hlv4, hhl_eq, hhl_get]
+        have hsum_le_tot : sumHeightsPrefix hdr.shape (l.val + 1) ≤ hdr.shape.total_height.val := by
+          rw [← hsum_d]; exact sumHeightsPrefix_mono hdr.shape (l.val + 1) hdr.shape.d.val (by omega)
+        step as ⟨l_u8, hl_u8⟩
+        have hl_u8_val : l_u8.val = l.val := by
+          rw [hl_u8]; change (BitVec.setWidth 8 l.bv).toNat = l.val
+          rw [BitVec.toNat_setWidth, show l.bv.toNat = l.val from rfl]; exact Nat.mod_eq_of_lt (by omega)
+        step with rust_wots_verify_pk_with_spec B hB hdr.p cur sig off l_u8 pos (by omega) (by omega) hpos_lt46 as ⟨cur1, hcur1⟩
+        have hwl : shape.WOTS_LAYER_LEN ⦃ x => x.val = 1024 ⦄ := by
+          unfold shape.WOTS_LAYER_LEN shape.WOTS_LEN shape.N; step*
+        step with hwl as ⟨wlen, hwlen⟩
+        step as ⟨off1', hoff1'⟩
+        step as ⟨l_u8', hl_u8'⟩
+        have hl_u8'_val : l_u8'.val = l.val := by
+          rw [hl_u8']; change (BitVec.setWidth 8 l.bv).toNat = l.val
+          rw [BitVec.toNat_setWidth, show l.bv.toNat = l.val from rfl]; exact Nat.mod_eq_of_lt (by omega)
+        step with rust_walk_ht_path_with_spec B hB hdr.p cur1 sig off1' l_u8' tree hl leaf
+          (by omega) hhl1 hhl40 htree_bd hleaf_lt (by omega) as ⟨cur2, hcur2⟩
+        step as ⟨hl_u, hhl_u⟩
+        have hhl_u_val : hl_u.val = hl.val := by rw [hhl_u]; exact u8_cast_usize_val hl
+        step as ⟨auth_bytes, hauth_bytes⟩
+        have hab_val : auth_bytes.val = hl.val * 16 := by rw [hauth_bytes, hhl_u_val, hN]
+        step as ⟨off2, hoff2⟩
+        step as ⟨l1, hl1⟩
+        refine ⟨⟨by omega, htree_lt46, by rw [hl1, hsum_next]; omega, ?_⟩, by omega⟩
+        rw [← hclimb, climbLayers_step hdrSpec (sliceToList sig) l.val (bytesToList cur) rem.val off.val hlv]
+        dsimp only
+        have hhl_spec : hdrSpec.shape.heights.getD l.val 0 = hl.val := hhl_eq.symm
+        have hoff2_eq : off2.val = off.val + 1024 + hl.val * 16 := by omega
+        have hoff1'_eq : off1'.val = off.val + 1024 := by omega
+        rw [hhl_spec, hl1, hoff2_eq, ← htree_val, hcur2, hcur1, hoff1'_eq, hl_u8_val, hl_u8'_val, hpos_val, hleaf_val, htree_val]
+        rfl
+      · simp only [hlt, ↓reduceIte]; apply wp_ok; dsimp only
+        have hl_eq : l.val = hdr.shape.d.val := by have : ¬ (l.val < layers.val) := hlt; omega
+        rw [← hclimb, climbLayers_done hdrSpec (sliceToList sig) l.val (bytesToList cur) rem.val off.val (by change hdr.shape.d.val ≤ l.val; omega)]
+    · exact ⟨Nat.zero_le _, hj_lt46, by unfold sumHeightsPrefix; simp; omega,
+             by dsimp only; rw [show off1.val = (BlincsShapeProof.shapeToSpec hdr.shape).headerLen + 2288 by omega]; rfl⟩
+  step with hloop as ⟨root, hroot⟩
+  rw [hroot]
+  change target = _
+  dsimp only [target]
+  rw [hcur0_spec, hj_eq]
+  rfl
+
+theorem rust_verify_parsed_with_spec {T : Type _} (B : blincs_verify_kernels.VerifyBackend T)
+    (hB : VerifyBackendSound B) (vk : Array Std.U8 24#usize) (hdr : verify_core.ParsedHeader)
+    (ctx msg sig : Slice Std.U8) (hvalid : BlincsShapeProof.ParsedHeaderValid hdr)
+    (hsig_len : sig.val.length = (BlincsShapeProof.shapeToSpec hdr.shape).sigLen)
+    (hctx : ctx.val.length ≤ 255) (htot : 2 + ctx.val.length + msg.val.length ≤ Usize.max) :
+    verified_path.verify_parsed_with B vk hdr ctx msg sig ⦃ b =>
+      b = (let hs := BlincsShapeProof.parsedHeaderToSpec hdr
+           let msg60 := hs.r.take 28 ++ (bytesToList vk).take 24 ++ hs.shape.raw ++ BlincsSpec.storeLE32 (UInt32.ofNat hs.eHi)
+           let kMsg := BlincsSpec.thash32 hs.p msg60 60 (UInt64.ofNat (BlincsSpec.tKdf 12 0))
+           let dMsg := BlincsSpec.blake3Keyed kMsg (BlincsSpec.ctxFrame (sliceToList ctx) (sliceToList msg))
+           let x := BlincsSpec.thash32 hs.p (dMsg ++ hs.r) 64 (UInt64.ofNat (BlincsSpec.tKdf 1 0))
+           let root := BlincsSpec.reconstructRootSpec hs x (sliceToList sig)
+           let candVk := BlincsSpec.vkCommit24 hs.p root hs.shape.raw
+           candVk == (bytesToList vk).take 24) ⦄ := by
+  unfold verified_path.verify_parsed_with
+  step with rust_derive_k_msg_with_spec B hB hdr.p vk hdr.r hdr.shape hdr.e_hi as ⟨k_msg, hk_msg⟩
+  step with BlincsTreeHashProof.rust_hash_d_msg_framed_with_spec B hB k_msg ctx msg hctx htot as ⟨d_msg, hd_msg⟩
+  step with rust_derive_x_with_spec B hB hdr.p d_msg hdr.r as ⟨x, hx⟩
+  step with rust_reconstruct_root_from_x_with_spec B hB hdr x sig hvalid hsig_len as ⟨root, hroot⟩
+  have htb : shape.Shape.to_bytes hdr.shape ⦃ a => a = hdr.shape.raw ⦄ := by
+    unfold shape.Shape.to_bytes; apply wp_ok; rfl
+  step with htb as ⟨sh4, hsh4⟩
+  step with rust_compute_vk_with_spec B hB hdr.p root sh4 as ⟨cand_vk, hcand_vk⟩
+  step with hB.ct_eq_24_spec cand_vk vk as ⟨b, hb⟩
+  have hvk24 : (bytesToList vk).take 24 = bytesToList vk := by
+    rw [List.take_of_length_le]; simp [bytesToList, vk.property]
+  rw [hb, hcand_vk, hsh4, hroot, hx, hd_msg, hk_msg, hvk24]
+  rfl
+
+/-- Main Parametric Flagship Theorem:
+    For ANY `VerifyBackend` `B` satisfying `VerifyBackendSound B` (including both `PureBackend`
+    and `FastAarch64Backend` whose linked ARM64 NEON+SME2 kernels are Z3-proved),
+    flagship `verified_path.verify_with_backend B` never panics/UBs and returns `Ok ()`
+    **if and only if** the independent mathematical specification `BlincsSpec.verifySpec`
+    returns `true`! -/
+theorem rust_verify_with_backend_iff_spec {T : Type _} (B : blincs_verify_kernels.VerifyBackend T)
+    (hB : VerifyBackendSound B) (vk : Array Std.U8 24#usize)
+    (ctx message signature : Slice Std.U8)
+    (htot : 2 + ctx.val.length + message.val.length ≤ Usize.max) :
+    verified_path.verify_with_backend B vk ctx message signature ⦃ res =>
+      (res = core.result.Result.Ok ()) ↔
+      BlincsSpec.verifySpec (bytesToList vk) (sliceToList ctx) (sliceToList message) (sliceToList signature) = true ⦄ := by
+  unfold verified_path.verify_with_backend BlincsSpec.verifySpec
+  have hclen_s : (sliceToList ctx).length = ctx.val.length := sliceToList_length ctx
+  have hmax_ctx : shape.MAX_CTX_LEN.val = 255 := by unfold shape.MAX_CTX_LEN; rfl
+  by_cases hgt : Slice.len ctx > shape.MAX_CTX_LEN
+  · simp only [hgt, ↓reduceIte]; apply wp_ok
+    have hgt_n : (sliceToList ctx).length > 255 := by
+      have : (Slice.len ctx).val > shape.MAX_CTX_LEN.val := hgt
+      have hlv : (Slice.len ctx).val = ctx.val.length := Slice.len_val ctx
+      omega
+    simp [hgt_n]
+  · simp only [hgt, ↓reduceIte]
+    have hctx_le : ctx.val.length ≤ 255 := by
+      have : ¬ ((Slice.len ctx).val > shape.MAX_CTX_LEN.val) := hgt
+      have hlv : (Slice.len ctx).val = ctx.val.length := Slice.len_val ctx
+      omega
+    have hngt_s : ¬ ((sliceToList ctx).length > 255) := by omega
+    simp only [hngt_s, ↓reduceIte]
+    step with BlincsShapeProof.rust_parse_and_validate_header_spec signature as ⟨opt, hopt⟩
+    cases opt with
+    | none =>
+      simp only; apply wp_ok; simp [hopt]
+    | some hdr =>
+      rcases hopt with ⟨hvalid, hsig_len, hparse_spec⟩
+      simp only [hparse_spec]
+      step with rust_verify_parsed_with_spec B hB vk hdr ctx message signature hvalid hsig_len hctx_le htot as ⟨b, hb⟩
+      cases b
+      · simp only [Bool.false_eq_true, ↓reduceIte]; apply wp_ok; rw [← hb]; simp
+      · simp only [↓reduceIte]; apply wp_ok; rw [← hb]; simp
+
+/-- Main Unconditional Flagship Theorem:
+    Directly on the extracted flagship entrypoint `blincs_verify::VerifyingKey::verify`,
+    discharging `PureBackend` unconditionally in Lean 4 with ONLY `[propext, Classical.choice, Quot.sound]`! -/
+theorem rust_verifying_key_verify_iff_spec (self : VerifyingKey)
+    (ctx message signature : Slice Std.U8)
+    (htot : 2 + ctx.val.length + message.val.length ≤ Usize.max) :
+    VerifyingKey.verify self ctx message signature ⦃ res =>
+      (res = core.result.Result.Ok ()) ↔
+      BlincsSpec.verifySpec (bytesToList self) (sliceToList ctx) (sliceToList message) (sliceToList signature) = true ⦄ := by
+  unfold VerifyingKey.verify
+  exact rust_verify_with_backend_iff_spec _ BlincsPureBackendProof.pure_backend_sound self ctx message signature htot
+
+end BlincsEndToEndProof

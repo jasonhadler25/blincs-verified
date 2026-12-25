@@ -1,0 +1,16 @@
+[package]
+name = "blincs-verify-kernels"
+version = "0.1.0"
+edition = "2024"
+description = "Zero-dependency, Z3-verified ARM64 NEON + SME2 and pure-Rust leaf BLAKE3 kernels for blincs-verify."
+repository = "https://github.com/servil-software-factory/blincs"
+license = "MIT OR Apache-2.0 OR TGPPL-1.0"
+readme = "../../README.md"
+
+[features]
+default = []
+# Force pure-Rust portable kernels (also used for live Charon + Aeneas -> Lean extraction).
+pure-rust = []
+
+[lints]
+workspace = true

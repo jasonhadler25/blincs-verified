@@ -30,7 +30,12 @@ name = "blincs-verify"
 version = "0.1.0"
 dependencies = [
  "blake3-servil-core",
+ "blincs-verify-kernels",
 ]
+
+[[package]]
+name = "blincs-verify-kernels"
+version = "0.1.0"
 
 [metadata]
 "hashset blake3-servil-core 0.20.0+5d7c17810c5c5d1cd4ccf6d8df2e6f29d504d822 (registry+https://github.com/rust-lang/crates.io-index)" = "blake3-zs6dif3n3sf72x24qxtfb7p4oedbqus5wzomtfbra553hqzzceeq.sha256-pqrioux6lvmin3c4plb3sfojngjr5nxfzm2ammpdgshy6kaxe3oa"

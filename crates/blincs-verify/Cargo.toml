@@ -14,9 +14,12 @@ default = []
 # `verify_quorum` sorting/dedup scratch. The crate remains `#![no_std]`,
 # `#![forbid(unsafe_code)]`, zero-alloc, and `0 B` lookup-table ROM by default.
 std = []
+# Force pure-Rust portable kernels (also used for live Charon + Aeneas -> Lean extraction).
+pure-rust = ["blincs-verify-kernels/pure-rust"]
 
 [dependencies]
 blake3-servil-core = { version = "=0.20.0", default-features = false }
+blincs-verify-kernels = { version = "=0.1.0", path = "../blincs-verify-kernels" }
 
 [lints]
 workspace = true
