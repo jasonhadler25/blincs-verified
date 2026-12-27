@@ -286,3 +286,140 @@ fn quorum_thresholds_exact_u128_and_dual_short_circuit() {
     bad_batch[17].1 = bad_sig.as_slice();
     assert!(!verify_batch(&bad_batch, &kv.ctx, &kv.msg));
 }
+
+#[test]
+fn verify_quorum_flat_batch_flat_and_base32_canonical_parity() {
+    use blincs_verify::quorum::{FlatSignatureRef, verify_batch_flat, verify_quorum_flat};
+
+    let kv = &load_kats()[0];
+    let good_vk = VerifyingKey::from_bytes(kv.vk);
+    let mut bad_sig = kv.sig.clone();
+    *bad_sig.last_mut().unwrap() ^= 0x01;
+
+    // Pack [good_sig | bad_sig | short_junk] into one contiguous flat blob.
+    let mut blob = Vec::new();
+    let off_good = blob.len();
+    blob.extend_from_slice(&kv.sig);
+    let off_bad = blob.len();
+    blob.extend_from_slice(&bad_sig);
+    let off_junk = blob.len();
+    blob.extend_from_slice(&[0u8; 4]);
+
+    let keys = [
+        WeightedKey::new(good_vk, 100),
+        WeightedKey::new(good_vk, 100),
+        WeightedKey::new(good_vk, 100),
+        WeightedKey::new(good_vk, 100),
+        WeightedKey::new(good_vk, 0),
+    ];
+
+    let scenarios: &[(&str, &[FlatSignatureRef], &[IndexedSignature<'_>], Threshold)] = &[
+        (
+            "early_accept_strict_2_3",
+            &[
+                FlatSignatureRef::new(0, off_good, kv.sig.len()),
+                FlatSignatureRef::new(1, off_good, kv.sig.len()),
+                FlatSignatureRef::new(2, off_good, kv.sig.len()),
+                FlatSignatureRef::new(3, off_good, kv.sig.len()),
+            ],
+            &[IndexedSignature::new(0, &kv.sig), IndexedSignature::new(1, &kv.sig), IndexedSignature::new(2, &kv.sig), IndexedSignature::new(3, &kv.sig)],
+            Threshold::StrictTwoThirds,
+        ),
+        (
+            "early_reject_after_bad_sig",
+            &[
+                FlatSignatureRef::new(0, off_bad, bad_sig.len()),
+                FlatSignatureRef::new(1, off_good, kv.sig.len()),
+                FlatSignatureRef::new(2, off_good, kv.sig.len()),
+            ],
+            &[IndexedSignature::new(0, &bad_sig), IndexedSignature::new(1, &kv.sig), IndexedSignature::new(2, &kv.sig)],
+            Threshold::StrictTwoThirds,
+        ),
+        (
+            "upfront_prescreen_reject_dup_and_zero",
+            &[
+                FlatSignatureRef::new(0, off_good, kv.sig.len()),
+                FlatSignatureRef::new(0, off_good, kv.sig.len()),
+                FlatSignatureRef::new(4, off_good, kv.sig.len()),
+                FlatSignatureRef::new(99, off_good, kv.sig.len()),
+            ],
+            &[IndexedSignature::new(0, &kv.sig), IndexedSignature::new(0, &kv.sig), IndexedSignature::new(4, &kv.sig), IndexedSignature::new(99, &kv.sig)],
+            Threshold::AtLeastTwoThirds,
+        ),
+        (
+            "uniform_first_encounter_malformed_blocks_later_valid",
+            &[FlatSignatureRef::new(0, off_junk, 4), FlatSignatureRef::new(0, off_good, kv.sig.len()), FlatSignatureRef::new(1, off_good, kv.sig.len())],
+            &[IndexedSignature::new(0, &[0u8; 4]), IndexedSignature::new(0, &kv.sig), IndexedSignature::new(1, &kv.sig)],
+            Threshold::AtLeastTwoThirds,
+        ),
+    ];
+
+    for &(name, flat_refs, idx_sigs, thresh) in scenarios {
+        let mut seen_a = [true; 5];
+        let mut seen_c = [true; 5];
+        let out_flat = verify_quorum_flat(&keys, flat_refs, &blob, &kv.ctx, &kv.msg, thresh, &mut seen_a);
+        let out_na = verify_quorum_no_alloc(&keys, idx_sigs, &kv.ctx, &kv.msg, thresh, &mut seen_c);
+        assert_eq!(out_flat, out_na, "flat vs no_alloc mismatch on {name}");
+        if name == "early_accept_strict_2_3" {
+            assert!(out_flat.accepted, "{name} must accept");
+            assert!(out_flat.skipped_short_circuit > 0, "{name} must short-circuit after reaching >2/3 quorum");
+        } else if name == "early_reject_after_bad_sig" {
+            assert!(!out_flat.accepted, "{name} must reject");
+            assert!(out_flat.skipped_short_circuit > 0, "{name} must short-circuit after remaining weight drops below >2/3");
+        }
+    }
+
+    // Out-of-bounds flat slice marks signer seen (first-encounter) and fails closed.
+    let oob_refs =
+        [FlatSignatureRef::new(0, blob.len() + 1, 10), FlatSignatureRef::new(0, off_good, kv.sig.len()), FlatSignatureRef::new(1, off_good, kv.sig.len())];
+    let mut seen_oob = [false; 5];
+    let out_oob = verify_quorum_flat(&keys, &oob_refs, &blob, &kv.ctx, &kv.msg, Threshold::AtLeastTwoThirds, &mut seen_oob);
+    assert!(!out_oob.accepted);
+    assert_eq!(out_oob.rejected_prescreen, 2);
+
+    // Extreme u64::MAX weights (sums past u64::MAX, exact u128 arithmetic without overflow).
+    let max_keys = [WeightedKey::new(good_vk, u64::MAX); 3];
+    let max_refs = [FlatSignatureRef::new(0, off_good, kv.sig.len()), FlatSignatureRef::new(1, off_good, kv.sig.len())];
+    let mut seen_max = [false; 3];
+    assert!(!verify_quorum_flat(&max_keys, &max_refs, &blob, &kv.ctx, &kv.msg, Threshold::StrictTwoThirds, &mut seen_max).accepted);
+    assert!(verify_quorum_flat(&max_keys, &max_refs, &blob, &kv.ctx, &kv.msg, Threshold::AtLeastTwoThirds, &mut seen_max).accepted);
+    assert!(verify_quorum_flat(&max_keys, &max_refs, &blob, &kv.ctx, &kv.msg, Threshold::StrictMajority, &mut seen_max).accepted);
+
+    // Flat batch verification parity + edge cases.
+    let bkeys = [good_vk; 4];
+    let boffs = [off_good; 4];
+    let blens = [kv.sig.len(); 4];
+    assert!(verify_batch_flat(&bkeys, &boffs, &blens, &blob, &kv.ctx, &kv.msg));
+    let bad_offs = [off_good, off_good, off_bad, off_good];
+    assert!(!verify_batch_flat(&bkeys, &bad_offs, &blens, &blob, &kv.ctx, &kv.msg));
+    assert!(!verify_batch_flat(&bkeys, &boffs[..3], &blens, &blob, &kv.ctx, &kv.msg));
+    assert!(!verify_batch_flat(&bkeys, &boffs, &blens, &blob, &[0u8; 256], &kv.msg));
+    let oob_offs = [off_good, blob.len(), off_good, off_good];
+    assert!(!verify_batch_flat(&bkeys, &oob_offs, &blens, &blob, &kv.ctx, &kv.msg));
+
+    // Canonical Base32 non-malleability checks across every byte pattern + tail pad bits.
+    for seed in 0u8..=32u8 {
+        let mut raw = [0u8; 24];
+        for (i, b) in raw.iter_mut().enumerate() {
+            *b = seed.wrapping_mul(17).wrapping_add((i as u8).wrapping_mul(31));
+        }
+        let vk = VerifyingKey::from_bytes(raw);
+        let b32 = vk.to_base32_bytes();
+        let s = core::str::from_utf8(&b32).unwrap();
+        assert_eq!(VerifyingKey::from_base32(s).unwrap(), vk);
+        // Uppercase must be rejected.
+        let upper = s.to_ascii_uppercase();
+        assert!(VerifyingKey::from_base32(&upper).is_err());
+        // Mutating any of the 3 trailing pad bits (low 3 bits of last 5-bit digit) must be rejected.
+        let last_ch = b32[38];
+        let last_val = if last_ch.is_ascii_lowercase() { last_ch - b'a' } else { last_ch - b'2' + 26 };
+        assert_eq!(last_val & 0x7, 0, "canonical encoder must emit 0 trailing pad bits");
+        for pad in 1u8..8u8 {
+            let mut tampered = b32;
+            let tv = last_val | pad;
+            tampered[38] = if tv < 26 { b'a' + tv } else { b'2' + (tv - 26) };
+            let ts = core::str::from_utf8(&tampered).unwrap();
+            assert!(VerifyingKey::from_base32(ts).is_err(), "non-zero pad={pad} must be rejected");
+        }
+    }
+}

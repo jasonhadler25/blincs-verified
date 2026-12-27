@@ -56,11 +56,12 @@ pub use params::{COMPACT_CACHE_LEN, COMPACT_CACHE_SLOTS, InvalidHostShape, MAX_H
 #[cfg(feature = "std")]
 pub use randomness::Randomness;
 
+use blincs_verify::__internal::reconstruct_root_from_x_with;
 use core::error::Error;
 use core::fmt;
-#[cfg(feature = "glitch-hardening")]
-use params::ct_eq_slice;
-use params::{SecretKey, VERIFYING_KEY_LEN as VK_LEN, parse_and_validate_header, verify_core_from_x, wipe_bytes};
+#[cfg(feature = "std")]
+use params::DefaultVerifyBackend;
+use params::{SignBackend, VERIFYING_KEY_LEN as VK_LEN, compute_vk_with, ct_eq_bytes, fail_stop, parse_and_validate_header};
 
 /// Error returned by streaming signing (`SigningKey::sign_with` / `CompactSigningKey::sign_with_into`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -89,37 +90,41 @@ impl<E: Error + 'static> Error for SignError<E> {
     }
 }
 
-/// Single-owner pre-release verification gate shared by host `SigningKey` and `#![no_std]`
-/// `CompactSigningKey`: checks optional `glitch-hardening` double-execution equality in constant
-/// time, then runs mandatory `VerifyCore` from `x`, wiping output buffer(s) before panicking on
-/// any fault.
-pub(crate) fn finalize_and_verify_sig(sk: &SecretKey, vk: &[u8; VK_LEN], x: &[u8; 32], sig: &mut [u8], second: Option<&mut [u8]>) {
-    #[cfg(feature = "glitch-hardening")]
+/// Single-owner crash-only pre-release verification gate shared by host `SigningKey` and
+/// `#![no_std]` `CompactSigningKey` across all wire-valid BLINCS Option 3 + Design X shapes
+/// (`8 <= H <= 46`): checks optional `glitch-hardening` double-execution equality in constant
+/// time, parses & validates the header, reconstructs the root via `reconstruct_root_from_x_with`,
+/// and checks `H_VK` in constant time, fail-stopping immediately on any fault.
+pub(crate) fn finalize_and_verify_sig_with<B: SignBackend>(vk: &[u8; VK_LEN], x: &[u8; 32], sig: &[u8], second: Option<&[u8]>) {
     if let Some(other) = second {
-        let equal = ct_eq_slice(sig, other);
-        wipe_bytes(other);
-        if !equal {
-            wipe_bytes(sig);
-            panic!("BLINCS glitch-hardening double-sign mismatch");
+        if !ct_eq_bytes(sig, other) {
+            fail_stop!("BLINCS glitch-hardening double-sign mismatch");
         }
     }
-    #[cfg(not(feature = "glitch-hardening"))]
-    let _ = second;
 
-    let ok = parse_and_validate_header(sig).is_some_and(|hdr| verify_core_from_x(&sk.pub_on_core(), vk, &hdr, x, sig));
+    let ok = match parse_and_validate_header(sig) {
+        Some(hdr) => {
+            let root = reconstruct_root_from_x_with::<B>(&hdr, x, sig);
+            let candidate_vk = compute_vk_with::<B>(&hdr.p, &root, hdr.shape.to_bytes());
+            B::ct_eq_24(&candidate_vk, vk)
+        }
+        None => false,
+    };
     if !ok {
-        wipe_bytes(sig);
-        panic!("BLINCS pre-release VerifyCore check failed");
+        fail_stop!("BLINCS pre-release VerifyCore check failed");
     }
 }
 
 #[cfg(feature = "std")]
 mod host {
-    use super::{InvalidHostShape, Randomness, SEED_LEN, Shape, SignError, VK_LEN, VerifyingKey, finalize_and_verify_sig, parse_and_validate_header};
-    use crate::content::{prepare_sign_slice, prepare_sign_stream};
+    use super::{
+        DefaultVerifyBackend, InvalidHostShape, Randomness, SEED_LEN, Shape, SignError, VK_LEN, VerifyingKey, compute_vk_with, finalize_and_verify_sig_with,
+        parse_and_validate_header,
+    };
+    use crate::content::{prepare_sign_slice_with, prepare_sign_stream};
     use crate::few_time::fors_sign_host;
     use crate::one_time::{TopCache, build_top_cache, sign_hypertree_host};
-    use crate::params::{self, BASE_HEADER_LEN as HDR_LEN, FORS_SECTION_LEN, SALT_LEN, SecretKey, compute_vk, ensure_init, parse_selector};
+    use crate::params::{self, BASE_HEADER_LEN as HDR_LEN, FORS_SECTION_LEN, SALT_LEN, SecretKey, parse_selector};
     use core::error::Error;
     use core::fmt;
 
@@ -231,11 +236,11 @@ mod host {
         /// (`has_e_hi == false` and every layer height `h_l <= MAX_HOST_LAYER_HEIGHT`).
         pub fn from_seed_with_shape(master_seed: &[u8; SEED_LEN], shape: Shape) -> Result<Self, InvalidHostShape> {
             params::validate_host_shape(shape)?;
-            ensure_init();
+            blake3_servil_core::initialize();
             let sk = SecretKey::derive(*master_seed, shape);
             let top_cache = build_top_cache(&sk);
             let root = top_cache.root();
-            let vk = compute_vk(sk.public_seed(), &root, shape.to_bytes());
+            let vk = compute_vk_with::<DefaultVerifyBackend>(sk.public_seed(), &root, shape.to_bytes());
             Ok(Self { sk, vk, top_cache })
         }
 
@@ -272,7 +277,7 @@ mod host {
         /// Sign `(ctx, message)` with fresh hedged randomness from `randomness` (fail-closed on RNG error).
         pub fn sign(&self, randomness: &Randomness, ctx: &[u8], message: &[u8]) -> Signature {
             let opt_rand = randomness.draw();
-            let (r, d_msg, x) = prepare_sign_slice(&self.sk, &self.vk, &opt_rand, ctx, message);
+            let (r, d_msg, x) = prepare_sign_slice_with::<DefaultVerifyBackend>(&self.sk, &self.vk, &opt_rand, ctx, message);
             randomness.mix_entropy(&d_msg);
             self.assemble_and_verify(&r, &x)
         }
@@ -292,19 +297,19 @@ mod host {
 
         /// Deterministic KAT-only signing helper with explicit `opt_rand` (do NOT use in production).
         pub fn sign_deterministic_kat(&self, opt_rand: &[u8; SALT_LEN], ctx: &[u8], message: &[u8]) -> Signature {
-            let (r, _d_msg, x) = prepare_sign_slice(&self.sk, &self.vk, opt_rand, ctx, message);
+            let (r, _d_msg, x) = prepare_sign_slice_with::<DefaultVerifyBackend>(&self.sk, &self.vk, opt_rand, ctx, message);
             self.assemble_and_verify(&r, &x)
         }
 
         fn assemble_and_verify(&self, r: &[u8; SALT_LEN], x: &[u8; 32]) -> Signature {
-            let mut out = self.assemble_once(r, x);
+            let out = self.assemble_once(r, x);
             #[cfg(feature = "glitch-hardening")]
-            let mut second = self.assemble_once(r, x);
+            let second = self.assemble_once(r, x);
             #[cfg(feature = "glitch-hardening")]
-            let second_ref: Option<&mut [u8]> = Some(&mut second);
+            let second_ref: Option<&[u8]> = Some(&second);
             #[cfg(not(feature = "glitch-hardening"))]
-            let second_ref: Option<&mut [u8]> = None;
-            finalize_and_verify_sig(&self.sk, &self.vk, x, &mut out, second_ref);
+            let second_ref: Option<&[u8]> = None;
+            finalize_and_verify_sig_with::<DefaultVerifyBackend>(&self.vk, x, &out, second_ref);
             Signature(out)
         }
 

@@ -25,10 +25,11 @@ def main():
             if term in txt:
                 sys.exit(f"FAIL: forbidden persistence term {term!r} found in {path}")
 
-    # 2. Enforce active (uncommented) `#![forbid(unsafe_code)]` in standalone verifier crate.
-    vlib = (ROOT / "crates/blincs-verify/src/lib.rs").read_text(encoding="utf-8")
-    if not re.search(r"(?m)^\s*#!\[forbid\(unsafe_code\)\]", vlib):
-        sys.exit("FAIL: crates/blincs-verify/src/lib.rs missing active #![forbid(unsafe_code)] attribute")
+    # 2. Enforce active (uncommented) `#![forbid(unsafe_code)]` in standalone verifier & kernel crates.
+    for rel in ("crates/blincs-verify/src/lib.rs", "crates/blincs-verify-kernels/src/lib.rs"):
+        vlib = (ROOT / rel).read_text(encoding="utf-8")
+        if not re.search(r"(?m)^\s*#!\[forbid\(unsafe_code\)\]", vlib):
+            sys.exit(f"FAIL: {rel} missing active #![forbid(unsafe_code)] attribute")
 
     # 3. Verify all 10 Design X tweak constructors exist in shape.rs.
     shape_rs = (ROOT / "crates/blincs-verify/src/shape.rs").read_text(encoding="utf-8")

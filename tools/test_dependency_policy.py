@@ -18,7 +18,11 @@ def package(name, folder=None, source=None):
             "manifest_path": str(place / "Cargo.toml")}
 
 
-OURS = [package("blincs", "."), package("blincs-verify", "crates/blincs-verify")]
+OURS = [
+    package("blincs", "."),
+    package("blincs-verify", "crates/blincs-verify"),
+    package("blincs-verify-kernels", "crates/blincs-verify-kernels"),
+]
 OUR_IDS = [p["id"] for p in OURS]
 
 
@@ -39,14 +43,14 @@ class Strangers(unittest.TestCase):
 
     def test_an_expected_name_in_another_folder_is_a_stranger(self):
         moved = package("blincs", "copy/blincs")
-        wrong = policy.strangers({"packages": [moved, OURS[1]], "workspace_members": [moved["id"], OURS[1]["id"]]}, root=ROOT)
+        wrong = policy.strangers({"packages": [moved, OURS[1], OURS[2]], "workspace_members": [moved["id"], OURS[1]["id"], OURS[2]["id"]]}, root=ROOT)
         self.assertEqual(len(wrong), 2)
         self.assertIn("blincs 1.0.0 is taken by path, from copy/blincs/", wrong[0])
         self.assertIn("expected crate blincs at ./Cargo.toml is absent", wrong[1])
 
     def test_another_name_in_the_root_folder_is_a_stranger(self):
         other = package("other", ".")
-        wrong = policy.strangers({"packages": [other, OURS[1]], "workspace_members": [other["id"], OURS[1]["id"]]}, root=ROOT)
+        wrong = policy.strangers({"packages": [other, OURS[1], OURS[2]], "workspace_members": [other["id"], OURS[1]["id"], OURS[2]["id"]]}, root=ROOT)
         self.assertTrue(any("other 1.0.0 is taken by path, from ./" in w for w in wrong), wrong)
         self.assertTrue(any("expected crate blincs at ./Cargo.toml is absent" in w for w in wrong), wrong)
 

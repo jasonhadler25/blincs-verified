@@ -1050,7 +1050,9 @@ theorem rust_comb_u64_spec (n k : Std.U32) (hn : n.val ≤ 63) (hk : k.val ≤ 2
 
 @[step]
 theorem rust_init_c0_spec : coding.INIT_C0 ⦃ c => c.val = BlincsSpec.combNat 63 23 ⦄ := by
-  unfold coding.INIT_C0; exact rust_comb_u64_spec 63#u32 23#u32 (by decide) (by decide)
+  unfold coding.INIT_C0
+  step with rust_comb_u64_spec 63#u32 23#u32 (by decide) (by decide) as ⟨c, hc⟩
+  exact hc
 
 @[step]
 theorem rust_init_c1_spec : coding.INIT_C1 ⦃ c => c.val = BlincsSpec.combNat 40 14 ⦄ := by

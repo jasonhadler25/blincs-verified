@@ -1,94 +1,39 @@
-//! Zero-dependency leaf BLAKE3 kernels for `blincs-verify`.
+//! Safe `#![no_std]` leaf BLAKE3 backend for `blincs-verify` (`#![forbid(unsafe_code)]`).
 //!
-//! - [`PureBackend`] is 100% safe `#![no_std]` Rust extracted directly by Charon + Aeneas with 0 axioms.
-//! - On `aarch64` (without `pure-rust`), [`DefaultVerifyBackend`] selects `aarch64_ffi::FastAarch64Backend`,
-//!   calling 16 straight-line zero-branch NEON/scalar kernels + 2 SME2 512-bit bulk chunk/parent
-//!   kernels, every single one proved in Z3 5.5.0 directly against stock 7-round BLAKE3.
+//! [`DefaultVerifyBackend`] is [`servil::Blake3ServilBackend`] and [`DefaultStreamHasher`] is
+//! [`servil::ServilStreamHasher`], delegating 100% of BLAKE3 primitives directly to
+//! `blake3-servil-core` (`0.21.0`, zero custom C/ASM).
+//!
+//! # Do Not Re-Implement `PureBackend` or Portable Rust Fallbacks
+//!
+//! This crate previously carried a pure-Rust `PureBackend` / `PureStreamHasher` and a `pure-rust`
+//! Cargo feature. They were intentionally deleted and **must not be re-introduced**:
+//! - Per the Servil Software Factory Manual (Chapter 7: *never fall back — do it in the one and
+//!   only best way, or fail-stop; define contracts to have the minimum number of useful modes*),
+//!   `blake3-servil-core` runs its verified assembly kernels on supported targets or refuses
+//!   unlisted targets at build time, with zero portable Rust fallback.
+//! - Formal verification in `verify/lean/` does not need a shipped pure-Rust fallback: Charon +
+//!   Aeneas extracts `blincs-verify` and `blincs` directly on the default build with
+//!   `blincs_verify_kernels::servil` kept abstract across [`VerifyBackend`] / [`SignBackend`] /
+//!   [`StreamHasher`], Lean 4 proves the entire BLINCS verifier and `#![no_std]` signer
+//!   parametrically for every sound backend implementation (with constructive non-vacuity
+//!   witnesses inside Lean), and `blake3-servil-core` proves its own kernels and API upstream.
 
 #![no_std]
+#![forbid(unsafe_code)]
 
-pub mod pure;
+pub mod servil;
 
-#[cfg(all(target_arch = "aarch64", not(feature = "pure-rust")))]
-pub mod aarch64_ffi;
-
-pub use pure::PureBackend;
-
-#[cfg(all(target_arch = "aarch64", not(feature = "pure-rust")))]
-pub type DefaultVerifyBackend = aarch64_ffi::FastAarch64Backend;
-
-#[cfg(not(all(target_arch = "aarch64", not(feature = "pure-rust"))))]
-pub type DefaultVerifyBackend = pure::PureBackend;
-
-/// Standard BLAKE3 initialization vector words.
-pub const BLAKE3_IV: [u32; 8] = [0x6A09_E667, 0xBB67_AE85, 0x3C6E_F372, 0xA54F_F53A, 0x510E_527F, 0x9B05_688C, 0x1F83_D9AB, 0x5BE0_CD19];
-
-/// BLAKE3 `CHUNK_START` domain flag.
-pub const CHUNK_START: u32 = 1;
-/// BLAKE3 `CHUNK_END` domain flag.
-pub const CHUNK_END: u32 = 2;
-/// BLAKE3 `PARENT` domain flag.
-pub const PARENT: u32 = 4;
-/// BLAKE3 `ROOT` domain flag.
-pub const ROOT: u32 = 8;
-/// BLAKE3 `KEYED_HASH` domain flag.
-pub const KEYED_HASH: u32 = 16;
-
-/// Decode a 32-byte key into 8 little-endian `u32` words.
-#[inline(always)]
-pub fn key_bytes_to_words(key: &[u8; 32]) -> [u32; 8] {
-    let mut out = [0u32; 8];
-    let mut i = 0usize;
-    while i < 8 {
-        let o = 4 * i;
-        out[i] = u32::from_le_bytes([key[o], key[o + 1], key[o + 2], key[o + 3]]);
-        i += 1;
-    }
-    out
-}
-
-/// Encode the first 4 chaining-value words into 16 little-endian bytes.
-#[inline(always)]
-pub fn words_to_bytes16(w: &[u32; 8]) -> [u8; 16] {
-    let mut out = [0u8; 16];
-    let mut i = 0usize;
-    while i < 4 {
-        let b = w[i].to_le_bytes();
-        let o = 4 * i;
-        out[o] = b[0];
-        out[o + 1] = b[1];
-        out[o + 2] = b[2];
-        out[o + 3] = b[3];
-        i += 1;
-    }
-    out
-}
-
-/// Encode all 8 chaining-value words into 32 little-endian bytes.
-#[inline(always)]
-pub fn words_to_bytes32(w: &[u32; 8]) -> [u8; 32] {
-    let mut out = [0u8; 32];
-    let mut i = 0usize;
-    while i < 8 {
-        let b = w[i].to_le_bytes();
-        let o = 4 * i;
-        out[o] = b[0];
-        out[o + 1] = b[1];
-        out[o + 2] = b[2];
-        out[o + 3] = b[3];
-        i += 1;
-    }
-    out
-}
+pub type DefaultVerifyBackend = servil::Blake3ServilBackend;
+pub type DefaultStreamHasher = servil::ServilStreamHasher;
 
 /// Minimal parametric cryptographic backend contract for `blincs-verify`.
 ///
 /// Every method corresponds to an exact 7-round stock BLAKE3 compression (or fixed-arity batch of
 /// independent compressions). Lean 4.36.0 proves `VerifyingKey::verify` correct for ANY `B`
-/// satisfying this contract; Z3 5.5.0 proves `FastAarch64Backend`'s linked ARM64 NEON + SME2
-/// instructions satisfy it.
+/// satisfying this contract; [`servil::Blake3ServilBackend`] delegates to upstream
+/// `blake3-servil-core` (Z3 + Lean 4 verified).
 pub trait VerifyBackend {
-    fn compress_block(cv: &[u32; 8], block: &[u8; 64], block_len: u32, counter: u64, flags: u32) -> [u32; 8];
     fn thash16_in16(key: &[u8; 32], input: &[u8; 16], counter: u64) -> [u8; 16];
     fn thash16_in32(key: &[u8; 32], input: &[u8; 32], counter: u64) -> [u8; 16];
     fn thash16_in48(key: &[u8; 32], input: &[u8; 48], counter: u64) -> [u8; 16];
@@ -101,17 +46,33 @@ pub trait VerifyBackend {
     fn thash16_in16_x11(key: &[u8; 32], inputs: &[[u8; 16]; 11], ctrs: &[u64; 11]) -> [[u8; 16]; 11];
     fn thash16_in32_x11(key: &[u8; 32], inputs: &[[u8; 32]; 11], ctrs: &[u64; 11]) -> [[u8; 16]; 11];
     fn thash16_in16_x22(key: &[u8; 32], inputs: &[[u8; 16]; 22], ctrs: &[u64; 22]) -> [[u8; 16]; 22];
-    fn thash16_quad64_x11(key: &[u8; 32], ends: &[[u8; 16]; 64], ctrs: &[u64; 11]) -> [[u8; 16]; 11];
-    fn thash16_quad64_x5(key: &[u8; 32], ends: &[[u8; 16]; 64], ctrs: &[u64; 5]) -> [[u8; 16]; 5];
+    fn thash16_in16_x23(key: &[u8; 32], inputs: &[[u8; 16]; 23], ctrs: &[u64; 23]) -> [[u8; 16]; 23];
+    fn thash16_quad64_x16(key: &[u8; 32], ends: &[[u8; 16]; 64], ctrs: &[u64; 16]) -> [[u8; 16]; 16];
     fn thash16_quad16_x4(key: &[u8; 32], mid16: &[[u8; 16]; 16], ctrs: &[u64; 4]) -> [[u8; 16]; 4];
 
-    fn hash_chunks_with_first(
-        key_words: &[u32; 8],
-        first_chunk: Option<&[u8; 1024]>,
-        rest_chunks: &[u8],
-        start_chunk: u64,
-        flags: u32,
-        out_cvs: &mut [[u8; 32]],
-    );
-    fn hash_adjacent_parents(key_words: &[u32; 8], children: &[[u8; 32]], flags: u32, out_cvs: &mut [[u8; 32]]);
+    fn hash_d_msg_framed(k_msg: &[u8; 32], ctx: &[u8], msg: &[u8]) -> [u8; 32];
+}
+
+/// Parametric incremental keyed BLAKE3 streaming hasher contract for `Verifier`.
+pub trait StreamHasher {
+    fn new_keyed(key: &[u8; 32]) -> Self;
+    fn update(&mut self, input: &[u8]);
+    fn finalize(&self) -> [u8; 32];
+}
+
+/// Minimal parametric cryptographic backend contract extending [`VerifyBackend`] for `#![no_std]`
+/// BLINCS signing (`CompactSigningKey`: key derivation, `Hedged-1-NMAC` `HPRF`, `FORS` signing,
+/// `WOTS-MT` signing, and C1/C2/C3 integrity checks).
+pub trait SignBackend: VerifyBackend {
+    fn thash32_in4(key: &[u8; 32], input: &[u8; 4], counter: u64) -> [u8; 32];
+    fn thash32_in32(key: &[u8; 32], input: &[u8; 32], counter: u64) -> [u8; 32];
+    fn thash32_in36(key: &[u8; 32], input: &[u8; 36], counter: u64) -> [u8; 32];
+    fn hash_d_salt_framed(k_in: &[u8; 32], ctx: &[u8], msg: &[u8]) -> [u8; 32];
+    fn ct_eq_16(a: &[u8; 16], b: &[u8; 16]) -> bool;
+
+    fn fors_prf_4(sk_tree: &[u8; 32], base_ctr: u64) -> [[u8; 16]; 4];
+    fn fors_leaves_4(p: &[u8; 32], raw4: &[[u8; 16]; 4], base_ctr: u64) -> [[u8; 16]; 4];
+    fn wots_prf_64(sk_tree: &[u8; 32], base_ctr: u64) -> [[u8; 16]; 64];
+    fn wots_chains_64_step1(p: &[u8; 32], cur: &[[u8; 16]; 64], base_ctr: u64) -> [[u8; 16]; 64];
+    fn wots_chains_64_step4(p: &[u8; 32], raw: &[[u8; 16]; 64], base_ctr: u64) -> [[u8; 16]; 64];
 }

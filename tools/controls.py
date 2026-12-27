@@ -12,14 +12,14 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CONTROLS = [
     (
         "VerifyCore enforces constant-time 24-byte H_VK commitment match",
-        "crates/blincs-verify/src/verify_core.rs",
-        "    ct_eq(&candidate_vk, vk)",
-        "    let _ = (&candidate_vk, vk);\n    true",
+        "crates/blincs-verify/src/verified_path.rs",
+        "    B::ct_eq_24(&candidate_vk, vk)\n}\n\n/// Top-level end-to-end formally verified",
+        "    let _ = (&candidate_vk, vk);\n    true\n}\n\n/// Top-level end-to-end formally verified",
         ["--test", "kats_and_quorum"],
     ),
     (
         "Header validation rejects non-canonical e_hi >= 2^(H - h_0 - 13)",
-        "crates/blincs-verify/src/verify_core.rs",
+        "crates/blincs-verify/src/verified_path.rs",
         "        if e >= shape.e_hi_limit() {\n            return None;\n        }",
         "        let _ = (e, shape.e_hi_limit());",
         ["--test", "kats_and_quorum"],
@@ -34,15 +34,15 @@ CONTROLS = [
     (
         "verify_quorum rejects duplicate signer submissions upfront",
         "crates/blincs-verify/src/quorum.rs",
-        "    if seen[item.signer_index] {\n        return None;\n    }",
-        "    if false && seen[item.signer_index] {\n        return None;\n    }",
+        "    if seen[signer_index] {\n        return None;\n    }",
+        "    if false && seen[signer_index] {\n        return None;\n    }",
         ["--test", "kats_and_quorum"],
     ),
     (
         "Streaming signing rejects message mutation between pass 1 and pass 2",
         "src/content.rs",
-        "    if len1 != len2 || !ct_eq(&d_salt1, &d_salt2) {\n        return Err(SignError::StreamChanged);\n    }",
-        "    let _ = (len1, len2, d_salt1, d_salt2);",
+        "        if self.len1 != self.len2 || !ct_eq_bytes(&self.d_salt1, &d_salt2) {\n            return None;\n        }",
+        "        if false && (self.len1 != self.len2 || !ct_eq_bytes(&self.d_salt1, &d_salt2)) {\n            return None;\n        }",
         ["--test", "integration"],
     ),
 ]

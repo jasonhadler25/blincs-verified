@@ -1,17 +1,28 @@
 /-
-  check_axioms.lean — Axiom audit for the entire flagship `blincs_verify` Lean 4.36.0 proof.
+  check_axioms.lean — Axiom audit for the entire flagship `blincs_verify` + `#![no_std]`
+  `CompactSigningKey` Lean 4.36.0 proof (zero `PureBackend` fallback).
   Asserts (and prints) that EVERY major theorem depends ONLY on Lean's three standard
   foundational axioms: `[propext, Classical.choice, Quot.sound]`.
   (NO `sorryAx`, NO `Lean.ofReduceBool`, NO `Lean.trustCompiler`, NO custom axioms!)
 -/
 import EndToEndFlagshipProof
+import Base32Proof
+import QuorumAndBatchProof
+import StreamingVerifierProof
+import SignerSpec
+import SignerBridge
+import SignerBackendProof
+import SignerCoreProof
+import SignerProof
+import StreamingSignerProof
 
-#print axioms BlincsPureBackendProof.pure_backend_sound
+#print axioms BlincsFlagshipProof.verify_backend_sound_inhabited
+#print axioms BlincsFlagshipProof.rust_hash_d_msg_framed_with_spec
 #print axioms BlincsShapeProof.rust_shape_from_bytes_spec
+#print axioms BlincsShapeProof.rust_shape_from_bytes_opt_spec
 #print axioms BlincsShapeProof.rust_parse_and_validate_header_spec
 #print axioms BlincsCodingProof.rust_parse_selector_spec
 #print axioms BlincsCodingProof.rust_wots_mt_buckets_spec
-#print axioms BlincsTreeHashProof.rust_hash_d_msg_framed_with_spec
 #print axioms BlincsEndToEndProof.rust_fold11_with_spec
 #print axioms BlincsEndToEndProof.rust_verify_fors_with_spec
 #print axioms BlincsEndToEndProof.rust_quadfold64_with_spec
@@ -21,3 +32,52 @@ import EndToEndFlagshipProof
 #print axioms BlincsEndToEndProof.rust_verify_parsed_with_spec
 #print axioms BlincsEndToEndProof.rust_verify_with_backend_iff_spec
 #print axioms BlincsEndToEndProof.rust_verifying_key_verify_iff_spec
+#print axioms BlincsBase32Proof.rust_encode_base32_24_spec
+#print axioms BlincsBase32Proof.rust_decode_base32_24_bytes_spec
+#print axioms BlincsBase32Proof.rust_base32_roundtrip
+#print axioms BlincsBase32Proof.rust_base32_canonical_iff
+#print axioms BlincsQuorumProof.rust_threshold_required_weight_spec
+#print axioms BlincsQuorumProof.rust_threshold_meets_iff_math
+#print axioms BlincsQuorumProof.rust_threshold_can_reach_iff_math
+#print axioms BlincsQuorumProof.rust_verify_batch_flat_with_iff_spec
+#print axioms BlincsQuorumProof.rust_verify_batch_flat_iff_spec
+#print axioms BlincsQuorumProof.rust_verify_quorum_flat_with_iff_spec
+#print axioms BlincsQuorumProof.rust_verify_quorum_flat_iff_spec
+#print axioms BlincsStreamingProof.stream_hasher_sound_inhabited
+#print axioms BlincsStreamingProof.rust_verifier_state_new_with_spec
+#print axioms BlincsStreamingProof.rust_verifier_state_update_spec
+#print axioms BlincsStreamingProof.rust_verifier_state_verify_with_spec
+#print axioms BlincsStreamingProof.rust_streaming_verifier_state_iff_spec
+#print axioms BlincsStreamingProof.rust_verifying_key_streaming_verifier_iff_spec
+#print axioms BlincsSignerSpec.blincs_spec_roundtrip_complete
+#print axioms BlincsSignerSpec.isCanonicalCompactSig_unique
+#print axioms BlincsSignerBackendProof.sign_backend_sound_inhabited
+#print axioms BlincsSignerBackendProof.signer_stream_hasher_sound_inhabited
+#print axioms BlincsSignerProof.rust_ct_eq_bytes_spec
+#print axioms BlincsSignerProof.rust_secret_key_derive_with_spec
+#print axioms BlincsSignerProof.rust_prepare_sign_slice_with_spec
+#print axioms BlincsSignerProof.rust_wots_mt_unrank_spec
+#print axioms BlincsSignerProof.rust_wots_pk_single_with_spec
+#print axioms BlincsSignerProof.rust_wots_sign_capture_with_spec
+#print axioms BlincsSignerProof.rust_merkle_push_fors_spec
+#print axioms BlincsSignerProof.rust_fors_sign_compact_with_spec
+#print axioms BlincsSignerProof.rust_merkle_push_cache_spec
+#print axioms BlincsSignerProof.rust_compact_from_seed_spec
+#print axioms BlincsSignerProof.rust_compact_cache_bytes_spec
+#print axioms BlincsSignerProof.rust_compact_from_seed_and_cache_spec
+#print axioms BlincsSignerProof.rust_compact_cache_roundtrip_spec
+#print axioms BlincsSignerProof.rust_sign_subtree_compact_with_spec
+#print axioms BlincsSignerProof.rust_finalize_and_verify_sig_with_spec
+#print axioms BlincsSignerProof.rust_compact_assemble_once_with_spec
+#print axioms BlincsSignerProof.rust_compact_assemble_and_verify_with_spec
+#print axioms BlincsSignerProof.rust_compact_sign_into_with_spec
+#print axioms BlincsSignerProof.rust_compact_sign_then_verify_roundtrip
+#print axioms BlincsSignerProof.rust_compact_sign_then_streaming_verify_roundtrip
+#print axioms BlincsStreamingSignerProof.rust_stream_sign_pass1_new_with_spec
+#print axioms BlincsStreamingSignerProof.rust_stream_sign_pass1_updates_spec
+#print axioms BlincsStreamingSignerProof.rust_stream_sign_pass1_into_pass2_spec
+#print axioms BlincsStreamingSignerProof.rust_stream_sign_pass2_updates_spec
+#print axioms BlincsStreamingSignerProof.rust_stream_sign_pass2_finalize_iff_spec
+#print axioms BlincsStreamingSignerProof.rust_compact_finish_stream_sign_into_with_spec
+#print axioms BlincsStreamingSignerProof.rust_compact_stream_sign_then_verify_and_stream_verify_roundtrip
+#print axioms BlincsStreamingSignerProof.rust_validate_host_shape_spec

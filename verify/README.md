@@ -1,68 +1,72 @@
-# Formal Verification of Flagship `blincs_verify::VerifyingKey::verify()`
+> **Specification status:** [`BLINCS_SPEC.pdf` on `blincs-paper` `main`](https://github.com/servil-software-factory/blincs-paper/blob/main/BLINCS_SPEC.pdf) is **deprecated** (older `48 B` VK / `6,656 B` signature revision). The **current BLINCS definition** formally verified here (**Option 3 + Design X**) is in [**`servil-software-factory/blincs-paper#162`**](https://github.com/servil-software-factory/blincs-paper/issues/162) (starting at the [Option 3 decision update](https://github.com/servil-software-factory/blincs-paper/issues/162#issuecomment-8016152182) and [Design X lock](https://github.com/servil-software-factory/blincs-paper/issues/162#issuecomment-8018365011)).
 
-This directory contains the complete, reproducible end-to-end formal verification suite for the flagship BLINCS verifier (`crates/blincs-verify`), proving functional equivalence against an independent mathematical BLINCS specification (`verify/lean/BlincsSpec.lean`) while running **faster than the unverified baseline across all 9 verification workloads**.
+# Formal Verification of Flagship `blincs-verify` & `#![no_std]` `CompactSigningKey` Signer
+
+This directory contains the complete, reproducible end-to-end formal verification suite covering:
+1. **100% of `crates/blincs-verify`'s public verification surface** — single-signature verification (`VerifyingKey::verify()`), single-pass streaming verification across arbitrary chunk splits (`VerifyingKey::verifier()`, `Verifier::{update, verify}`, `VerifierState`), canonical RFC 4648 Base32 verifying-key encoding/decoding (`coding::{encode_base32_24, decode_base32_24_bytes}`), overflow-free `u128` consensus thresholds (`quorum::Threshold::{required_weight, meets, can_reach}`), all-valid batch verification (`quorum::verify_batch_flat{,_with}`), and weighted-threshold quorum verification (`quorum::verify_quorum_flat{,_with}`) — while running **faster than the unverified baseline across all 9 verification workloads with zero forked C/ASM kernels and zero pure-Rust fallback**.
+2. **100% of the `#![no_std]` zero-alloc `CompactSigningKey` signer** (`src/{compact,few_time,one_time,content,params}.rs`) — key derivation (`SecretKey::derive_with`), deterministic/hedged salt & message framing (`prepare_sign_slice_with`), `WOTS-MT` keygen & signing (`wots_pk_single_with`, `wots_sign_capture_with`), `FORS` signing (`merkle_push_fors`, `fors_sign_compact_with`), top-tree cache construction (`merkle_push_cache`, `from_seed`), C1 + 127-link upper-tree cache-load & subtree/VK commitment gates (`cache_bytes`, `from_seed_and_cache`, `assemble_once_with`), crash-only shared pre-release self-verification & `glitch-hardening` double-execution comparison (`ct_eq_bytes`, `finalize_and_verify_sig_with`), two-pass streaming signing with TOCTOU anti-mutation soundness (`StreamSignPass1`, `StreamSignPass2`, `start_stream_sign_with`, `stream_sign_pass2_with`, `finish_stream_sign_into_with`), and **parametric end-to-end Rust signer -> Rust verifier round-trip completeness** (for every backend satisfying `SignBackendSound`, `VerifyBackendSound`, and `StreamHasherSound`, with constructive non-vacuity witnesses inside Lean: `from_seed` -> `sign_into` AND two-pass streaming sign over independent arbitrary chunk splits `chunks1`, `chunks2` -> bit-for-bit identical 5,972-byte signature -> BOTH `VerifyingKey::verify == Ok(())` AND streaming `Verifier::verify == Ok(())` over a third arbitrary chunk split `chunks3`; the concrete `servil.rs` adapter remains outside the Lean refinement proof and delegates to upstream Z3 + Lean-verified `blake3-servil-core`).
+
+3. **Host `SigningKey` strict Volatile boundary & shared all-shape pre-release verification barrier** (`src/params.rs::validate_host_shape`, `src/lib.rs::finalize_and_verify_sig_with`) — exact `has_e_hi == false ∧ ∀ l < d, h_l <= 20` validation (32-bit shift safety) and crash-only fail-closed all-shape (`8 <= H <= 46`) post-sign verification + `glitch-hardening` double-execution gate shared by both host `SigningKey` and `#![no_std]` `CompactSigningKey`.
 
 ## Architecture
 
-- **`crates/blincs-verify`** remains strictly `#![forbid(unsafe_code)]`, `#![no_std]`, and zero-allocation. Its entire verification pipeline (`verified_path.rs`, `shape.rs`, `coding.rs`, `verify_core.rs`) is parameterized over `blincs_verify_kernels::VerifyBackend`.
-- **`crates/blincs-verify-kernels`** isolates the leaf BLAKE3 compression primitives behind `VerifyBackend`:
-  - `PureBackend` (`--features pure-rust`, and default on non-`aarch64` targets such as Arm Cortex-M33/M55): 100% safe `#![no_std]` Rust extracted live by Charon + Aeneas with **0 axioms** and unconditionally proved in Lean 4 (`PureBackendProof.lean`).
-  - `FastAarch64Backend` (default on `aarch64`): 16 straight-line zero-branch ARM64 NEON/scalar kernels + 2 SME2 512-bit bulk chunk/parent kernels, every single one proved in Z3 5.5.0 directly from the final linked executable on disk against stock 7-round BLAKE3.
+- **`crates/blincs-verify`** is strictly `#![forbid(unsafe_code)]`, `#![no_std]`, zero-allocation, zero-table, and depends **exclusively** on `blincs-verify-kernels`. Its entire verification pipeline (`verified_path.rs`, `shape.rs`, `coding.rs`, `quorum.rs`) is parameterized over `blincs_verify_kernels::VerifyBackend`, and every runtime verifier entry point (`VerifyingKey::verify`, `Verifier::verify`, `verify_quorum*`, `verify_batch*`, and signing self-check) executes the exact Lean-proved `verified_path` engine.
+- **`src/compact.rs`** (`CompactSigningKey` and its `#![no_std]` zero-alloc helpers in `src/{params,content,few_time,one_time}.rs`) is parameterized over `blincs_verify_kernels::SignBackend: VerifyBackend`, allowing live 0-axiom Charon + Aeneas extraction of the complete `#![no_std]` signer alongside the verifier.
+- **`crates/blincs-verify-kernels`** is also strictly `#![forbid(unsafe_code)]` and `#![no_std]`, providing **one and only one** concrete implementation (`servil::Blake3ServilBackend` + `servil::ServilStreamHasher`), delegating all BLAKE3 primitives unconditionally to upstream `blake3-servil-core` (`Compressor`, `TreeHasher`, `convenience::Hasher`), whose assembly kernels (x86-64 AVX-512/AVX2/SSE4.1, AArch64 NEON/SME2, RISC-V, Cortex-M) and Rust API are formally verified upstream via Z3 5.5.0 + Lean 4.36.0. Zero custom C, assembly, `build.rs`, or `unsafe` code remains in `blincs-verified`.
 
-## Proof Artifacts
+> **Design invariant — do NOT re-implement `PureBackend` or portable Rust fallbacks:** A pure-Rust `PureBackend` / `PureStreamHasher` and `pure-rust` Cargo feature were intentionally deleted and **must not be re-introduced**. Per the Servil Software Factory Manual (Chapter 7: *never fall back — do it in the one and only best way, or fail-stop; minimum number of useful modes*), `blake3-servil-core` runs its assembly kernels or refuses unlisted targets at build time. Formal verification here extracts the default `#![no_std]` build directly with `blincs_verify_kernels::servil` kept universally quantified across `VerifyBackend` / `SignBackend` / `StreamHasher` (`ServilVerifyHost` / `ServilSignHost`), proving every top-level API for every sound backend implementation alongside constructive non-vacuity witnesses inside Lean.
 
-### 1. Lean 4.36.0 + External `leanchecker` (`verify/lean/`)
+> **Trust boundary:** Every Lean theorem over the public entry points (`VerifyingKey::verify`, `Verifier`, `verify_batch_flat`, `verify_quorum_flat`, `CompactSigningKey::{from_seed, from_seed_and_cache, sign_into}`, and the three signer-to-verifier round-trip theorems) is **conditional on the parametric backend contracts** (`VerifyBackendSound`, `SignBackendSound`, `StreamHasherSound`). The constructive Lean witnesses (`verify_backend_sound_inhabited`, `stream_hasher_sound_inhabited`, `sign_backend_sound_inhabited`, `signer_stream_hasher_sound_inhabited`) prove those contracts are consistent and non-vacuous; the concrete thin adapter `crates/blincs-verify-kernels/src/servil.rs` is not extracted into Lean and instead delegates to upstream Z3 + Lean-verified `blake3-servil-core`, cross-checked by runtime KAT and boundary parity tests (`tests/verified_parity.rs`, `tests/kats_and_quorum.rs`).
 
-All 8 modules compile with `-DwarningAsError=true`, pass external `leanchecker`, and pass `check_axioms.lean` with **only Lean's three standard axioms** `[propext, Classical.choice, Quot.sound]` (0 `sorryAx`, 0 `Lean.ofReduceBool`, 0 custom axioms):
+## Proof Artifacts (`verify/lean/`)
+
+All 24 Lean 4.36.0 modules compile with `-DwarningAsError=true`, pass external `leanchecker`, and pass `check_axioms.lean` with **only Lean's three standard axioms** `[propext, Classical.choice, Quot.sound]` across all 65 major theorems (0 `sorryAx`, 0 `Lean.ofReduceBool`, 0 `Lean.trustCompiler`, 0 custom axioms):
 
 | Module | Proves |
 |---|---|
-| `BlincsFlagshipVerify.lean` | Live Charon + Aeneas extraction of `crates/blincs-verify` (`324` defs, `0` axioms, `0` `blake3_servil_core` refs) |
+| `BlincsVerify/{Types,Funs}.lean` + `BlincsVerify/{TypesExternal,FunsExternal}.lean` + `BlincsFlagshipVerify.lean` | Live Charon + Aeneas extraction of `crates/blincs-verify` on the default `#![no_std]` build (`0` axioms, `0` `blake3_servil_core` refs, `ServilVerifyHost` universally quantified) |
 | `BlincsSpec.lean` | Independent mathematical specification of BLAKE3, shape headers, counter tweaks, WOTS-MT, FORS, hypertree, and `verifySpec` |
-| `BackendContract.lean` | `VerifyBackendSound B` interface contract |
-| `PureBackendProof.lean` | Unconditional proof of `VerifyBackendSound PureBackend` |
+| `BackendContract.lean` | 15-method `VerifyBackendSound B` interface contract, `rust_hash_d_msg_framed_with_spec`, and constructive non-vacuity witness **`verify_backend_sound_inhabited`** |
 | `ShapeAndTweaksProof.lean` | `Shape::from_bytes`, `parse_and_validate_header`, and all 10 `H <= 46` counter-tweak domains |
 | `CodingProof.lean` | `parse_selector`, Hensel modular inverses, Pascal unranking, and disjoint `< 64` `wots_mt_buckets` |
-| `TreeHashProof.lean` | Full 4-path BLAKE3 framed message hash (`1blk`, `2blk`, `1chunk`, `multi` with `1024`-chunk SME2 super-slabs, `128`-chunk slabs, `64`-chunk batch, binary CV stack) |
-| `EndToEndFlagshipProof.lean` | `fold11_with`, `verify_fors_with`, `quadfold64_with`, 4-wave 22-lane SIMD `wots_verify_pk_with`, `walk_ht_path_with`, `reconstruct_root_from_x_with`, parametric **`rust_verify_with_backend_iff_spec`**, and unconditional **`rust_verifying_key_verify_iff_spec`** |
-| `check_axioms.lean` | Strict `#print axioms` audit across all 15 major theorems |
-| `run_flagship_controls.sh` | 6/6 live planted Rust source fault controls (`MAX_CTX_LEN`, `T_K_MSG`, header version check, WOTS-MT `INIT_C0`, BLAKE3 `ROOT` flag, wave-4 step counter) — each extracts via live Charon+Aeneas and is semantically rejected by Lean |
-
-### 2. Z3 5.5.0 Linked-Binary Proofs (`verify/z3/`)
-
-Run directly on the linked release executable (`bench/target/release/blincs-bench`):
-
-- **Counter-tweak domain separation (`H <= 46`):** 36/36 pairwise disjoint + 9/9 non-zero (UNSAT).
-- **16/16 zero-branch linked ARM64 NEON/scalar kernels:** `34,605` linked ARM64 instructions, `54,901` Z3 UNSAT queries, 0 branches.
-- **2/2 SME2 512-bit bulk kernels** (`_blincs_vk_sme2_{chunks,parents}_512`): `3,628` linked SME2 instructions verified byte-identical to the clang-assembled SME2 object proved for every group count via symbolic induction (`parents_every` + `every`).
-- **6/6 linked-binary tamper controls:** 1-bit / condition mutations patched directly into the executable on disk are all rejected by Z3.
+| `EndToEndFlagshipProof.lean` | `pack_pair32`, `fold11_with`, `verify_fors_with`, single-batch 16-lane `quadfold64_with`, 4-wave `22+22+22+23` SIMD `wots_verify_pk_with` (zero scalar tail, in-place `&mut`), `walk_ht_path_with`, `reconstruct_root_from_x_with`, parametric **`rust_verify_with_backend_iff_spec`**, and default-build **`rust_verifying_key_verify_iff_spec`** |
+| `Base32Proof.lean` | `b32_encode_digit`, `b32_decode_digit`, `encode_base32_24`, `decode_base32_24_bytes`, round-trip (`rust_base32_roundtrip`), and full canonical non-malleability (`rust_base32_canonical_iff`) over all $2^{192}$ verifying keys |
+| `QuorumAndBatchProof.lean` | Overflow-free `u128` `Threshold::{required_weight, meets, can_reach}` across `0..=u128::MAX`, unconditional total-weight non-overflow on 32/64-bit targets, all-valid batch verification (`rust_verify_batch_flat{,_with}_iff_spec`), and weighted-threshold quorum verification (`rust_verify_quorum_flat{,_with}_iff_spec`: uniform first-encounter deduplication, upfront prescreen rejection, exact `u128` weight sum, and dual-direction short-circuiting soundness & completeness) |
+| `StreamingVerifierProof.lean` | Parametric `StreamHasherSound` + constructive non-vacuity witness **`stream_hasher_sound_inhabited`**, `VerifierState::{new_with, update, verify_with}`, and default-build **`rust_verifying_key_streaming_verifier_iff_spec`** proving `VerifyingKey::verifier` -> `Verifier::update*` (arbitrary chunk splits) -> `Verifier::verify` `↔ BlincsSpec.verifySpec` |
+| `BlincsSigner/{Types,Funs}.lean` + `BlincsSigner/{TypesExternal,FunsExternal}.lean` + `BlincsSignerVerify.lean` | Live Charon + Aeneas extraction of `#![no_std]` `CompactSigningKey` + two-pass streaming signer + shared pre-release gate & host shape validator on the default `#![no_std]` build (`0` axioms, `0` `blake3_servil_core` refs, `ServilSignHost` universally quantified + exact identity `core.hint.black_box`) |
+| `SignerSpec.lean` | Independent mathematical signer specification (`derive{P,SkTree,SkPrf}Spec`, `hprfSpec`, `merkleNode`, `wotsPkSpec`, `forsRootSpec`, `htNodeSpec`, `IsCanonicalCompactSig`), canonical uniqueness (`isCanonicalCompactSig_unique`), and pure completeness theorem **`blincs_spec_roundtrip_complete`** |
+| `SignerBridge.lean` | Zero-axiom structural equality bridge linking shared `blincs_verify` definitions across `BlincsSignerVerify.lean` and `BlincsFlagshipVerify.lean` |
+| `SignerBackendProof.lean` | 25-method `SignBackendSound S` + `SignerStreamHasherSound SH` contracts and constructive non-vacuity witnesses **`sign_backend_sound_inhabited`** & **`signer_stream_hasher_sound_inhabited`** |
+| `SignerCoreProof.lean` | `write_node16`, `pack_pair16`, `ct_eq_bytes` (including `core::hint::black_box`), binary Merkle-stack carry invariants, `SecretKey::{derive_with, derive_k_in_with, finalize_salt_with, derive_salt_slice_with}`, `prepare_sign_slice_with`, `wots_mt_unrank`, `wots_pk_single_with`, `wots_sign_capture_with`, `merkle_push_fors`, `fors_sign_compact_with` |
+| `SignerProof.lean` | `merkle_push_cache`, `CompactSigningKey::{from_seed, cache_bytes, from_seed_and_cache}` (canonical `cache[0] == 0` + 127 internal upper-tree links + C1 load gate + cache round-trip), `merkle_push_auth`, `sign_subtree_compact_with`, unified all-shape crash-only pre-release gate **`rust_finalize_and_verify_sig_with_spec`** (C2 `VerifyCore` + `glitch-hardening` double-execution soundness across all `8 <= H <= 46` shapes), `assemble_once_with` (C1 subtree/VK checks), `sign_into_with`, and Rust-to-Rust round-trips **`rust_compact_sign_then_verify_roundtrip`** & **`rust_compact_sign_then_streaming_verify_roundtrip`** |
+| `StreamingSignerProof.lean` | Closure-free two-pass `#![no_std]` streaming signer (`StreamSignPass1::{new_with, update*, into_pass2}`, `StreamSignPass2::{update*, finalize}`, `CompactSigningKey::{start_stream_sign_with, stream_sign_pass2_with, finish_stream_sign_into_with}`): pass-1/pass-2 TOCTOU anti-mutation fail-closed iff, bit-for-bit parity with one-pass `sign_into`, 3-way arbitrary-chunk round-trip **`rust_compact_stream_sign_then_verify_and_stream_verify_roundtrip`**, PLUS host `validate_host_shape` strict Volatile boundary (`rust_validate_host_shape_spec`) |
+| `check_axioms.lean` | Strict `#print axioms` audit across all 65 major verifier + signer theorems |
+| `run_flagship_controls.sh` | 20/20 live planted Rust source fault controls (10 verifier + 10 signer/host) — each extracts via live Charon+Aeneas on the default `#![no_std]` build and is semantically rejected by Lean |
 
 ## Reproducing All Verification Gates
 
 ```bash
-# Prerequisites: charon, aeneas (AENEAS_ROOT), lean 4.36.0 + leanchecker, Python 3 + z3-solver
+# Prerequisites: charon, aeneas (AENEAS_ROOT), lean 4.36.0 + leanchecker
 AENEAS_ROOT=/path/to/aeneas/backends/lean \
-Z3_PYTHON=/path/to/python3-with-z3 \
 ./verify/verify_flagship.sh
 ```
 
-`verify/verify_flagship.sh` runs all 5 stages sequentially:
-1. Z3 linked-binary verification of all 18 ARM64 NEON + SME2 kernels + 6/6 tamper controls (+ optional `prove_sme2.py` induction when `BLAKE3_VERIFY_DIR` is set)
-2. Live Charon + Aeneas extraction drift check (byte-for-byte match against `verify/lean/BlincsFlagshipVerify.lean`)
-3. Clean Lean 4.36.0 compilation of all 8 modules (`-DwarningAsError=true`)
-4. External `leanchecker` on all 8 `.olean`s + strict `check_axioms.lean` audit
-5. 6/6 live planted Rust source fault controls
+`verify/verify_flagship.sh` runs all 4 stages sequentially:
+1. Live Charon + Aeneas extraction drift checks (byte-for-byte match against BOTH `verify/lean/BlincsVerify/{Types,Funs}.lean` AND `verify/lean/BlincsSigner/{Types,Funs}.lean`, asserting 0 axioms & 0 `blake3_servil_core` refs)
+2. Clean Lean 4.36.0 compilation of all 24 modules (`-DwarningAsError=true`)
+3. External `leanchecker` on all 24 `.olean`s + strict `check_axioms.lean` audit across all 65 theorems
+4. 20/20 live planted Rust source fault controls (10 verifier + 10 signer/host)
 
-## Performance (Apple M6, Quiet Alternating A/B/A/B vs. Baseline `90e3b4dd43`)
+## Performance (Apple M6, vs. `0.20.0` Baseline & Prior 18-Kernel Fork)
 
-| Workload (`blincs-bench`) | Baseline `90e3b4dd43` | Verified (`feat/verified-verifying-key`) | Delta |
-|---|---:|---:|---:|
-| `verify slice 32 B` | `9.8 us` | **`9.5 us`** | `-3.1%` |
-| `verify slice 64 B` | `10.1 us` | **`9.6 us`** | `-5.0%` |
-| `verify stream 64 B` | `10.4 us` | **`9.4–9.5 us`** | `-9.1%` |
-| `verify slice 1 KiB` | `10.8 us` | **`10.4 us`** | `-3.7%` |
-| `verify slice 64 KiB` | `24.7 us` (`2,654 MB/s`) | **`21.6 us` (`3,035 MB/s`)** | `-12.6%` |
-| `verify slice 1 MiB` | `164.6 us` (`6,370 MB/s`) | **`162.8–163.0 us` (`6,437 MB/s`)** | `-1.0%` (`-46.6%` ins) |
-| `verify stream 1 MiB` | `273.4–273.5 us` | **`271.2–272.2 us`** | `-0.6%` |
-| `quorum 32 signers (SC)` | `136.7–136.8 us` | **`122.9–123.1 us`** (`7.09 IPC`) | `-10.0%` |
-| `batch verify 32 sigs` | `314.0–314.2 us` | **`282.4–282.5 us`** (`7.08 IPC`) | `-10.1%` |
+| Workload (`blincs-bench`) | Upstream `blincs` (`0.20.0`) | Prior 18-Kernel Fork (`b7bc9727`) | Verified `blincs-verify` + `blake3-servil-core 0.21.0` (0 forked kernels) | vs. `0.20.0` | vs. 18-Kernel Fork |
+|---|---:|---:|---:|---:|---:|
+| `verify slice 32 B` | `9.8 us` | `9.2 us` | **`8.3 us`** (`39.9k cyc`) | **`-15.3%`** | **`-9.8%`** |
+| `verify slice 64 B` | `9.8 us` | `9.25 us` | **`8.4 us`** (`40.2k cyc`) | **`-14.3%`** | **`-9.2%`** |
+| `verify stream 64 B` | `9.95 us` | `9.4 us` | **`9.0 us`** (`43.2k cyc`) | **`-9.5%`** | **`-4.3%`** |
+| `verify slice 1 KiB` | `10.5 us` | `10.1 us` | **`9.1 us`** (`43.5k cyc`) | **`-13.3%`** | **`-9.9%`** |
+| `verify slice 64 KiB` | `24.6 us` (`2,664 MB/s`) | `21.5 us` (`3,048 MB/s`) | **`20.4 us` (`3,214 MB/s`)** | **`-17.1%`** | **`-5.1%`** |
+| `verify slice 1 MiB` | `164.0 us` (`6,396 MB/s`) | `161.1 us` (`6,510 MB/s`) | **`149.3 us` (`7,022 MB/s`)** | **`-9.0%`** | **`-7.3%`** |
+| `verify stream 1 MiB` | `272.0 us` (`3,854 MB/s`) | `271.9 us` (`3,856 MB/s`) | **`271.5 us` (`3,862 MB/s`)** | `-0.2%` | `-0.1%` |
+| `quorum 32 signers (SC)` | `133.0 us` | `119.5 us` | **`116.7 us`** (`559k cyc`) | **`-12.3%`** | **`-2.3%`** |
+| `batch verify 32 sigs` | `308.5 us` | `280.1 us` | **`276.8 us`** (`1.27M cyc`) | **`-10.3%`** | **`-1.2%`** |

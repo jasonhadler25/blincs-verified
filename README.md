@@ -1,6 +1,8 @@
+> **Specification status:** [`BLINCS_SPEC.pdf` on `blincs-paper` `main`](https://github.com/servil-software-factory/blincs-paper/blob/main/BLINCS_SPEC.pdf) is **deprecated** (older `48 B` VK / `6,656 B` signature revision) and does **not** match this codebase. The **current BLINCS definition** implemented here (**Option 3 + Design X**) is in [**`servil-software-factory/blincs-paper#162`**](https://github.com/servil-software-factory/blincs-paper/issues/162) (starting at the [Option 3 decision update](https://github.com/servil-software-factory/blincs-paper/issues/162#issuecomment-8016152182) and [Design X lock](https://github.com/servil-software-factory/blincs-paper/issues/162#issuecomment-8018365011)), alongside the executable oracle [`reference/blincs.py`](reference/blincs.py) and [`test_vectors/`](test_vectors/README.md).
+
 # BLINCS (`blincs` & `blincs-verify`)
 
-This repository implements **BLINCS** (**Option 3 + Design X**, strictly Volatile-side signing with a unified `#![no_std]` verifier) in Rust. **SLINCS** is a framework for stateless post-quantum signatures, and **BLINCS** instantiates it with unmodified keyed BLAKE3 (`24`-byte verifying keys / 39-character lowercase RFC 4648 Base32, `5,972`-byte canonical Volatile `[10, 10, 14]` signatures, `515` short-message Verify compressions, and a `10^9`-signature per-key signing budget). For the design rationale, normative specification, formal proofs, and benchmarks, see the [BLINCS portal](https://servil-software-factory.github.io/blincs-paper/).
+This repository implements **BLINCS** (**Option 3 + Design X**, strictly Volatile-side signing with a unified `#![no_std]` verifier) in Rust. **SLINCS** is a framework for stateless post-quantum signatures, and **BLINCS** instantiates it with unmodified keyed BLAKE3 (`24`-byte verifying keys / 39-character lowercase RFC 4648 Base32, `5,972`-byte canonical Volatile `[10, 10, 14]` signatures, `515` short-message Verify compressions, and a `10^9`-signature per-key signing budget). For the current protocol definition see [`servil-software-factory/blincs-paper#162`](https://github.com/servil-software-factory/blincs-paper/issues/162) (the older PDFs on the [BLINCS portal](https://servil-software-factory.github.io/blincs-paper/) are superseded pending updated publication).
 
 ## Rust API Terminology
 
@@ -57,7 +59,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 ## Weighted Quorum & Batch Verification (`blincs::quorum` / `blincs_verify::quorum`)
 
-The `quorum` module provides generic weighted-threshold verification (`Threshold::StrictTwoThirds`, `AtLeastTwoThirds`, `StrictMajority`, `AtLeast(u128)`), upfront `O(1)` header/duplicate pre-screening, descending-weight scheduling, batched `H_VK`, and dual-direction short-circuiting, alongside an all-valid `verify_batch` helper and a `#![no_std]` zero-allocation `verify_quorum_no_alloc` entry point.
+The `quorum` module provides generic weighted-threshold verification (`Threshold::StrictTwoThirds`, `AtLeastTwoThirds`, `StrictMajority`, `AtLeast(u128)`), upfront `O(1)` header/duplicate pre-screening, descending-weight scheduling, and dual-direction short-circuiting, alongside an all-valid `verify_batch` helper and `#![no_std]` zero-allocation entry points (`verify_quorum_no_alloc`, `verify_quorum_flat`, `verify_batch_flat`).
 
 ## Runtime Profile & Platforms
 
@@ -68,7 +70,8 @@ The `quorum` module provides generic weighted-threshold verification (`Threshold
 
 ## Documentation
 
-- [BLINCS Portal & Papers](https://servil-software-factory.github.io/blincs-paper/) — design rationale, normative specification, formal proofs, and comparison
+- [Current BLINCS Definition (`blincs-paper#162`)](https://github.com/servil-software-factory/blincs-paper/issues/162) — Option 3 + Design X specification thread ([`BLINCS_SPEC.pdf` on `main`](https://github.com/servil-software-factory/blincs-paper/blob/main/BLINCS_SPEC.pdf) and the [BLINCS portal](https://servil-software-factory.github.io/blincs-paper/) describe the deprecated earlier revision)
 - [Live Benchmarks (`bench-sigs`)](https://servil-software-factory.github.io/bench-sigs/) — multi-host timings and Cortex-M footprint
 - [`SECURITY.md`](SECURITY.md) — Rust operator obligations and timing contracts
 - [`QUALITY.md`](QUALITY.md) — verification layers and planted-fault controls
+- [`verify/README.md`](verify/README.md) — end-to-end Charon + Aeneas + Lean 4.36.0 formal verification of `crates/blincs-verify`, `#![no_std]` `CompactSigningKey`, streaming signing, and host `SigningKey` safety gates (`./verify/verify_flagship.sh`)

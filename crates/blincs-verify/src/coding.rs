@@ -360,7 +360,10 @@ pub fn wots_mt_buckets(digest: &[u8; N]) -> ([u8; 6], [u8; 9], [u8; 12], [u8; 14
     (out4, out3, out2, out1)
 }
 
-const B32_ALPHABET: &[u8; 32] = b"abcdefghijklmnopqrstuvwxyz234567";
+#[inline(always)]
+const fn b32_encode_digit(d: u32) -> u8 {
+    if d < 26 { b'a' + (d as u8) } else { b'2' + ((d - 26) as u8) }
+}
 
 /// Encode a 24-byte `VerifyingKey` into its canonical 39-character lowercase unpadded RFC 4648 Base32 string.
 pub fn encode_base32_24(bytes: &[u8; VERIFYING_KEY_LEN]) -> [u8; VERIFYING_KEY_BASE32_LEN] {
@@ -372,21 +375,36 @@ pub fn encode_base32_24(bytes: &[u8; VERIFYING_KEY_LEN]) -> [u8; VERIFYING_KEY_B
     while i < VERIFYING_KEY_LEN {
         bit_buf = (bit_buf << 8) | u32::from(bytes[i]);
         bit_len += 8;
-        while bit_len >= 5 {
+        if bit_len >= 5 {
             bit_len -= 5;
-            out[oi] = B32_ALPHABET[((bit_buf >> bit_len) & 0x1f) as usize];
+            out[oi] = b32_encode_digit((bit_buf >> bit_len) & 0x1f);
+            oi += 1;
+        }
+        if bit_len >= 5 {
+            bit_len -= 5;
+            out[oi] = b32_encode_digit((bit_buf >> bit_len) & 0x1f);
             oi += 1;
         }
         i += 1;
     }
-    out[oi] = B32_ALPHABET[((bit_buf << 3) & 0x1f) as usize];
+    out[oi] = b32_encode_digit((bit_buf << 3) & 0x1f);
     out
 }
 
-/// Decode a strict 39-character lowercase unpadded RFC 4648 Base32 string into a 24-byte `VerifyingKey`,
+#[inline(always)]
+const fn b32_decode_digit(ch: u8) -> Option<u32> {
+    if ch >= b'a' && ch <= b'z' {
+        Some((ch - b'a') as u32)
+    } else if ch >= b'2' && ch <= b'7' {
+        Some(((ch - b'2') as u32) + 26)
+    } else {
+        None
+    }
+}
+
+/// Decode a strict 39-byte lowercase unpadded RFC 4648 Base32 byte slice into a 24-byte `VerifyingKey`,
 /// rejecting uppercase characters, invalid symbols, wrong lengths, or non-zero trailing padding bits.
-pub fn decode_base32_24(s: &str) -> Option<[u8; VERIFYING_KEY_LEN]> {
-    let raw = s.as_bytes();
+pub fn decode_base32_24_bytes(raw: &[u8]) -> Option<[u8; VERIFYING_KEY_LEN]> {
     if raw.len() != VERIFYING_KEY_BASE32_LEN {
         return None;
     }
@@ -395,24 +413,33 @@ pub fn decode_base32_24(s: &str) -> Option<[u8; VERIFYING_KEY_LEN]> {
     let mut bit_len: u32 = 0;
     let mut oi = 0usize;
     let mut i = 0usize;
-    while i < VERIFYING_KEY_BASE32_LEN {
-        let ch = raw[i];
-        let val: u32 = match ch {
-            b'a'..=b'z' => u32::from(ch - b'a'),
-            b'2'..=b'7' => u32::from(ch - b'2') + 26,
-            _ => return None,
-        };
-        bit_buf = (bit_buf << 5) | val;
-        bit_len += 5;
-        if bit_len >= 8 {
-            bit_len -= 8;
-            out[oi] = (bit_buf >> bit_len) as u8;
-            oi += 1;
+    let mut valid = true;
+    while i < VERIFYING_KEY_BASE32_LEN && valid {
+        match b32_decode_digit(raw[i]) {
+            Some(val) => {
+                bit_buf = (bit_buf << 5) | val;
+                bit_len += 5;
+                if bit_len >= 8 {
+                    bit_len -= 8;
+                    out[oi] = (bit_buf >> bit_len) as u8;
+                    oi += 1;
+                }
+            }
+            None => {
+                valid = false;
+            }
         }
         i += 1;
     }
-    if (bit_buf & 0x7) != 0 {
+    if !valid || (bit_buf & 0x7) != 0 {
         return None;
     }
     Some(out)
+}
+
+/// Decode a strict 39-character lowercase unpadded RFC 4648 Base32 string into a 24-byte `VerifyingKey`,
+/// rejecting uppercase characters, invalid symbols, wrong lengths, or non-zero trailing padding bits.
+#[inline]
+pub fn decode_base32_24(s: &str) -> Option<[u8; VERIFYING_KEY_LEN]> {
+    decode_base32_24_bytes(s.as_bytes())
 }

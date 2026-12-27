@@ -1,7 +1,7 @@
 /-
   ShapeAndTweaksProof.lean — Lean 4.36.0 proofs of:
     1. Option 3 `shape.Shape.from_bytes` ≡ `BlincsSpec.shapeFromBytes` (across all 2^32 headers!)
-    2. `verify_core.parse_and_validate_header` ≡ `BlincsSpec.parseHeaderSpec`
+    2. `verified_path.parse_and_validate_header` ≡ `BlincsSpec.parseHeaderSpec`
     3. All 10 Design X counter-tweak domains ≡ `BlincsSpec.t*` (exact `u64ToUInt64` equality!)
 -/
 import Aeneas
@@ -22,7 +22,7 @@ def shapeToSpec (s : shape.Shape) : BlincsSpec.ShapeSpec where
   totalHeight := s.total_height.val
   hasEHi := s.has_e_hi
 
-def parsedHeaderToSpec (h : verify_core.ParsedHeader) : BlincsSpec.ParsedHeaderSpec where
+def parsedHeaderToSpec (h : verified_path.ParsedHeader) : BlincsSpec.ParsedHeaderSpec where
   shape := shapeToSpec h.shape
   eHi := h.e_hi.val
   p := bytesToList h.p
@@ -525,15 +525,126 @@ theorem rust_shape_from_bytes_spec (raw : Array Std.U8 4#usize) :
               unfold shapeToSpec; simp [Array.make, hthv]
     · exact ⟨Nat.zero_le _, by unfold partialSum; rfl, fun k hk => absurd hk (Nat.not_lt_zero k)⟩
 
+private def shapeResToOpt : core.result.Result shape.Shape shape.InvalidShape → Option shape.Shape
+  | .Ok s => some s
+  | .Err _ => none
+
+private theorem wp_exists_ok {α : Type _} {m : Result α} {p : α → Prop} (h : m ⦃ p ⦄) :
+    ∃ x, m = ok x ∧ p x := by
+  cases m with
+  | ret x => exact ⟨x, rfl, (WP.spec_ok x).mp h⟩
+  | vis e k => exact False.elim ((WP.spec_vis e k).mp h)
+  | div => exact False.elim (WP.spec_div.mp h)
+
+private theorem result_bind_congr {α β : Type _} (m : Result α) (f g : α → Result β)
+    (h : ∀ a, f a = g a) : (do let a ← m; f a) = (do let a ← m; g a) := by
+  have : f = g := funext h; rw [this]
+  rfl
+
+private theorem shape_from_bytes_opt_loop_eq (raw : Array Std.U8 4#usize) (has_e_hi : Bool)
+    (d : Std.U8) (h_arr : Array Std.U8 4#usize) :
+    ∀ (n : Nat) (total : Std.U16) (i : Std.Usize), i.val ≤ 4 → 4 - i.val = n →
+      shape.Shape.from_bytes_opt_loop raw has_e_hi d h_arr total i =
+        (do let r ← shape.Shape.validate_parts_loop raw d h_arr has_e_hi total i; ok (shapeResToOpt r)) := by
+  intro n
+  induction n with
+  | zero =>
+    intro total i hi hn
+    unfold shape.Shape.from_bytes_opt_loop shape.Shape.validate_parts_loop
+    rw [loop, loop]
+    unfold shape.Shape.from_bytes_opt_loop.body shape.Shape.validate_parts_loop.body
+    have h4 : shape.MAX_HT_LAYERS.val = 4 := by unfold shape.MAX_HT_LAYERS; rfl
+    have hnotlt : ¬ (i < shape.MAX_HT_LAYERS) := by
+      intro h; have : i.val < shape.MAX_HT_LAYERS.val := h; omega
+    simp only [hnotlt, ↓reduceIte, lift, bind_ok, Std.bind_assoc]
+    by_cases h1 : total < UScalar.cast .U16 shape.MIN_TOTAL_HEIGHT
+    · simp only [h1, ↓reduceIte, bind_ok]; rfl
+    · simp only [h1, ↓reduceIte]
+      by_cases h2 : total > UScalar.cast .U16 shape.MAX_TOTAL_HEIGHT
+      · simp only [h2, ↓reduceIte, bind_ok]; rfl
+      · simp only [h2, ↓reduceIte]
+        cases has_e_hi with
+        | false => simp only [Bool.false_eq_true, ↓reduceIte, bind_ok]; rfl
+        | true =>
+          simp only [↓reduceIte, Std.bind_assoc]
+          apply result_bind_congr (Array.index_usize h_arr 0#usize); intro v0
+          by_cases h3 : v0 < 18#u8
+          · simp only [h3, ↓reduceIte, bind_ok]; rfl
+          · simp only [h3, ↓reduceIte, Std.bind_assoc]
+            apply result_bind_congr (v0 + 13#u8); intro v1
+            by_cases h4' : UScalar.cast .U8 total <= v1 <;> simp only [h4', ↓reduceIte, bind_ok] <;> rfl
+  | succ k ih =>
+    intro total i hi hn
+    unfold shape.Shape.from_bytes_opt_loop shape.Shape.validate_parts_loop
+    rw [loop, loop]
+    unfold shape.Shape.from_bytes_opt_loop.body shape.Shape.validate_parts_loop.body
+    have h4 : shape.MAX_HT_LAYERS.val = 4 := by unfold shape.MAX_HT_LAYERS; rfl
+    have hlt : i < shape.MAX_HT_LAYERS := by
+      have : i.val < shape.MAX_HT_LAYERS.val := by omega
+      exact this
+    simp only [hlt, ↓reduceIte, lift, bind_ok, Std.bind_assoc]
+    by_cases hd : i < UScalar.cast .Usize d
+    · simp only [hd, ↓reduceIte, Std.bind_assoc]
+      apply result_bind_congr (Array.index_usize h_arr i); intro vi
+      by_cases hz : vi = 0#u8
+      · simp only [hz, ↓reduceIte, bind_ok]; rfl
+      · simp only [hz, ↓reduceIte]
+        by_cases hgt : vi > shape.MAX_LAYER_HEIGHT
+        · simp only [hgt, ↓reduceIte, bind_ok]; rfl
+        · simp only [hgt, ↓reduceIte, bind_ok, Std.bind_assoc]
+          apply result_bind_congr (total + UScalar.cast .U16 vi); intro tot1
+          have hmax := usize_max_ge
+          rcases wp_exists_ok (@Usize.add_spec i 1#usize (by scalar_tac)) with ⟨i1, hi1_eq, hi1_val⟩
+          rw [hi1_eq]; simp only [bind_ok]
+          simpa only [shape.Shape.from_bytes_opt_loop, shape.Shape.validate_parts_loop,
+            shape.Shape.from_bytes_opt_loop.body, shape.Shape.validate_parts_loop.body,
+            lift, bind_ok] using ih tot1 i1 (by scalar_tac) (by scalar_tac)
+    · simp only [hd, ↓reduceIte, Std.bind_assoc]
+      apply result_bind_congr (Array.index_usize h_arr i); intro vi
+      by_cases hnz : vi = 0#u8
+      · simp only [hnz, bne_self_eq_false, Bool.false_eq_true, ↓reduceIte, Std.bind_assoc]
+        have hmax := usize_max_ge
+        rcases wp_exists_ok (@Usize.add_spec i 1#usize (by scalar_tac)) with ⟨i1, hi1_eq, hi1_val⟩
+        rw [hi1_eq]; simp only [bind_ok]
+        simpa only [shape.Shape.from_bytes_opt_loop, shape.Shape.validate_parts_loop,
+          shape.Shape.from_bytes_opt_loop.body, shape.Shape.validate_parts_loop.body,
+          lift, bind_ok] using ih total i1 (by scalar_tac) (by scalar_tac)
+      · simp only [bne_iff_ne, ne_eq, hnz, not_false_eq_true, ↓reduceIte, bind_ok]; rfl
+
+theorem rust_shape_from_bytes_opt_spec (raw : Array Std.U8 4#usize) :
+    shape.Shape.from_bytes_opt raw ⦃ res =>
+      match res with
+      | some s => ShapeValid s ∧ BlincsSpec.shapeFromBytes (bytesToList raw) = some (shapeToSpec s)
+      | none => BlincsSpec.shapeFromBytes (bytesToList raw) = none ⦄ := by
+  have heq : shape.Shape.from_bytes_opt raw = (do let r ← shape.Shape.from_bytes raw; ok (shapeResToOpt r)) := by
+    unfold shape.Shape.from_bytes_opt shape.Shape.from_bytes shape.Shape.validate_parts
+    simp only [lift, bind_ok, Std.bind_assoc]
+    apply result_bind_congr (core.num.U32.from_le_bytes raw >>> 27#i32); intro s1
+    by_cases hver : UScalar.cast .U8 (s1 &&& 31#u32) = 1#u8
+    · simp only [hver, bne_self_eq_false, Bool.false_eq_true, ↓reduceIte, Std.bind_assoc]
+      apply result_bind_congr (core.num.U32.from_le_bytes raw >>> 26#i32); intro _
+      apply result_bind_congr ((core.num.U32.from_le_bytes raw &&& 3#u32) + 1#u32); intro _
+      apply result_bind_congr (core.num.U32.from_le_bytes raw >>> 2#i32); intro _
+      apply result_bind_congr (core.num.U32.from_le_bytes raw >>> 8#i32); intro _
+      apply result_bind_congr (core.num.U32.from_le_bytes raw >>> 14#i32); intro _
+      apply result_bind_congr (core.num.U32.from_le_bytes raw >>> 20#i32); intro _
+      exact shape_from_bytes_opt_loop_eq raw _ _ _ 4 0#u16 0#usize (by decide) rfl
+    · simp only [hver, bne_iff_ne, ne_eq, not_false_eq_true, ↓reduceIte, bind_ok]; rfl
+  rw [heq]
+  step with rust_shape_from_bytes_spec raw as ⟨r, hr⟩
+  cases r with
+  | Ok s => exact hr
+  | Err _ => exact hr
+
 -- ========================================================================== --
--- 3. `verify_core.parse_and_validate_header` ≡ `BlincsSpec.parseHeaderSpec`  --
+-- 3. `verified_path.parse_and_validate_header` ≡ `BlincsSpec.parseHeaderSpec` --
 -- ========================================================================== --
 
-def ParsedHeaderValid (h : verify_core.ParsedHeader) : Prop :=
+def ParsedHeaderValid (h : verified_path.ParsedHeader) : Prop :=
   ShapeValid h.shape ∧ h.e_hi.val < (shapeToSpec h.shape).eHiLimit
 
 theorem rust_parse_and_validate_header_spec (sig : Slice Std.U8) :
-    verify_core.parse_and_validate_header sig ⦃ res =>
+    verified_path.parse_and_validate_header sig ⦃ res =>
       match res with
       | some hdr =>
         ParsedHeaderValid hdr ∧
@@ -541,7 +652,7 @@ theorem rust_parse_and_validate_header_spec (sig : Slice Std.U8) :
         BlincsSpec.parseHeaderSpec (sliceToList sig) = some (parsedHeaderToSpec hdr)
       | none =>
         BlincsSpec.parseHeaderSpec (sliceToList sig) = none ⦄ := by
-  unfold verify_core.parse_and_validate_header BlincsSpec.parseHeaderSpec
+  unfold verified_path.parse_and_validate_header BlincsSpec.parseHeaderSpec
   have hmax := usize_max_ge
   have hsig_len : (sliceToList sig).length = sig.val.length := sliceToList_length sig
   have hsig_len_val : (Slice.len sig).val = sig.val.length := Slice.len_val sig
@@ -564,12 +675,12 @@ theorem rust_parse_and_validate_header_spec (sig : Slice Std.U8) :
       rw [hmap]
       have hcases : k = 0 ∨ k = 1 ∨ k = 2 ∨ k = 3 := by omega
       rcases hcases with rfl | rfl | rfl | rfl <;> simp [Array.make, hb0, hb1, hb2, hb3]
-    step with rust_shape_from_bytes_spec as ⟨r, hr⟩
+    step with rust_shape_from_bytes_opt_spec as ⟨r, hr⟩
     rw [hraw_eq] at hr
     cases r with
-    | Err _ =>
+    | none =>
       simp only; apply wp_ok; simp [hr]
-    | Ok s =>
+    | some s =>
       have ⟨hsv, hsh_eq⟩ := hr
       simp only [hsh_eq]
       step with rust_shape_sig_len_spec s hsv as ⟨slen, hslen, hslen_le⟩
@@ -599,11 +710,11 @@ theorem rust_parse_and_validate_header_spec (sig : Slice Std.U8) :
             ∀ (p_off r_off : Std.Usize),
               p_off.val = (shapeToSpec s).headerLen - 64 →
               r_off.val = (shapeToSpec s).headerLen - 32 →
-              verify_core.parse_and_validate_header_loop0 sig (Array.repeat 32#usize 0#u8) (Array.repeat 32#usize 0#u8) p_off r_off 0#usize ⦃ pr =>
+              verified_path.parse_and_validate_header_loop0 sig (Array.repeat 32#usize 0#u8) (Array.repeat 32#usize 0#u8) p_off r_off 0#usize ⦃ pr =>
                 bytesToList pr.1 = ((sliceToList sig).drop ((shapeToSpec s).headerLen - 64)).take 32 ∧
                 bytesToList pr.2 = ((sliceToList sig).drop ((shapeToSpec s).headerLen - 32)).take 32 ⦄ := by
           intro p_off r_off hpo hro
-          unfold verify_core.parse_and_validate_header_loop0
+          unfold verified_path.parse_and_validate_header_loop0
           apply loop.spec_decr_nat
             (inv := fun q => ∃ (hi : q.2.2.val ≤ 32),
               ∀ k (hk : k < q.2.2.val),
@@ -612,7 +723,7 @@ theorem rust_parse_and_validate_header_spec (sig : Slice Std.U8) :
             (measure := fun q => 32 - q.2.2.val)
           · intro ⟨p, r1, i⟩ ⟨hi, hinv⟩
             dsimp only at hi hinv
-            unfold verify_core.parse_and_validate_header_loop0.body
+            unfold verified_path.parse_and_validate_header_loop0.body
             by_cases hlt : i < shape.KEY_LEN
             · simp only [hlt, ↓reduceIte]; have hiv : i.val < 32 := by have : i.val < shape.KEY_LEN.val := hlt; omega
               step*
@@ -645,11 +756,11 @@ theorem rust_parse_and_validate_header_spec (sig : Slice Std.U8) :
             ∀ (p_off r_off : Std.Usize),
               p_off.val = (shapeToSpec s).headerLen - 64 →
               r_off.val = (shapeToSpec s).headerLen - 32 →
-              verify_core.parse_and_validate_header_loop1 sig (Array.repeat 32#usize 0#u8) (Array.repeat 32#usize 0#u8) p_off r_off 0#usize ⦃ pr =>
+              verified_path.parse_and_validate_header_loop1 sig (Array.repeat 32#usize 0#u8) (Array.repeat 32#usize 0#u8) p_off r_off 0#usize ⦃ pr =>
                 bytesToList pr.1 = ((sliceToList sig).drop ((shapeToSpec s).headerLen - 64)).take 32 ∧
                 bytesToList pr.2 = ((sliceToList sig).drop ((shapeToSpec s).headerLen - 32)).take 32 ⦄ := by
           intro p_off r_off hpo hro
-          unfold verify_core.parse_and_validate_header_loop1
+          unfold verified_path.parse_and_validate_header_loop1
           apply loop.spec_decr_nat
             (inv := fun q => ∃ (hi : q.2.2.val ≤ 32),
               ∀ k (hk : k < q.2.2.val),
@@ -658,7 +769,7 @@ theorem rust_parse_and_validate_header_spec (sig : Slice Std.U8) :
             (measure := fun q => 32 - q.2.2.val)
           · intro ⟨p, r1, i⟩ ⟨hi, hinv⟩
             dsimp only at hi hinv
-            unfold verify_core.parse_and_validate_header_loop1.body
+            unfold verified_path.parse_and_validate_header_loop1.body
             by_cases hlt : i < shape.KEY_LEN
             · simp only [hlt, ↓reduceIte]; have hiv : i.val < 32 := by have : i.val < shape.KEY_LEN.val := hlt; omega
               step*

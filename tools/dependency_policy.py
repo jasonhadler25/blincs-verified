@@ -31,6 +31,7 @@ ROOT = Path(__file__).resolve().parent.parent
 OURS = {
     "blincs": ".",
     "blincs-verify": "crates/blincs-verify",
+    "blincs-verify-kernels": "crates/blincs-verify-kernels",
 }
 
 

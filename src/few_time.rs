@@ -1,9 +1,9 @@
 //! Unified binary `FORS` (`F2(11 x 2^12)`: `k = 11` trees, height `a = 12`, `4,096` leaves/tree,
 //! `45,056` leaves total, `2,288` B global level-major wire payload) + 4-call `Fold11` (`4+4+3->3->1`).
 
-use crate::compact::MerkleStack;
-use crate::params::{FORS_A, FORS_K, FORS_SECTION_LEN, FORS_T, N, SecretKey, fold11, t_fors_leaf, t_fors_node, wipe_nodes};
-use blake3_servil_core::throughput::TreeHasher;
+#[cfg(feature = "std")]
+use crate::params::{DefaultVerifyBackend, FORS_SECTION_LEN};
+use crate::params::{FORS_A, FORS_K, FORS_T, N, SecretKey, SignBackend, fold11_with, pack_pair16, t_fors_leaf, t_fors_node, write_node16};
 #[cfg(feature = "std")]
 use std::cell::RefCell;
 
@@ -40,10 +40,7 @@ impl ForsTreeScratch {
         FORS_SCRATCH.with(|cell| {
             let mut slot = cell.borrow_mut();
             let s = slot.get_or_insert_with(Self::new);
-            let res = f(s);
-            // Best-effort wipe of secret FORS leaf preimages before releasing TLS scratch.
-            wipe_nodes(&mut s.raw);
-            res
+            f(s)
         })
     }
 }
@@ -128,49 +125,83 @@ pub(crate) fn fors_sign_host(sk: &SecretKey, j: u64, fors_idx: &[u16; FORS_K], f
         roots.copy_from_slice(&src[..FORS_K]);
     });
 
-    fold11(&pub_oc, j, &roots)
+    fold11_with::<DefaultVerifyBackend>(sk.public_seed(), j, &roots)
 }
 
-/// Zero-allocation `#![no_std]` binary FORS signer (`~400 B` stack): streams 4 leaves at a time
-/// (`2 x 32 B` folded Dual PRF calls) through a 12-slot `MerkleStack<12>`, producing bit-exact
-/// level-major `fors_out` (`2,288` B) and returning `val_0 = Fold11(roots)`.
-pub(crate) fn fors_sign_compact(sk: &SecretKey, pub_oc: &TreeHasher, j: u64, fors_idx: &[u16; FORS_K], fors_out: &mut [u8]) -> [u8; N] {
-    assert_eq!(fors_out.len(), FORS_SECTION_LEN);
+#[inline]
+fn merkle_push_fors<B: SignBackend>(
+    p: &[u8; 32],
+    j: u64,
+    tree_idx: usize,
+    target: usize,
+    leaf: usize,
+    node_in: [u8; N],
+    slots: &mut [[u8; N]; FORS_A],
+    root: &mut [u8; N],
+    out: &mut [u8],
+    out_off: usize,
+) {
+    let mut node = node_in;
+    let mut u = leaf;
+    let mut h = 0usize;
+    let mut done = false;
+    while h < FORS_A && !done {
+        if u == ((target >> h) ^ 1) {
+            let auth_off = out_off + FORS_K * N + (h * FORS_K + tree_idx) * N;
+            write_node16(out, auth_off, &node);
+        }
+        if (u & 1) == 0 {
+            slots[h] = node;
+            done = true;
+        } else {
+            let pair = pack_pair16(&slots[h], &node);
+            let parent_u = u >> 1;
+            let parent_h = h + 1;
+            let ctr = t_fors_node(j, tree_idx as u8, parent_h as u8, parent_u as u16);
+            node = B::thash16_in32(p, &pair, ctr);
+            u = parent_u;
+            if parent_h == FORS_A {
+                *root = node;
+            }
+            h = parent_h;
+        }
+    }
+}
+
+/// Zero-allocation `#![no_std]` binary FORS signer (`~400 B` stack) parameterized over `B: SignBackend`:
+/// streams 4 leaves at a time (`2 x 32 B` folded Dual PRF calls) through a 12-slot stack accumulator,
+/// writing the bit-exact level-major `2,288` B FORS section at `out[out_off..out_off + 2288]` and
+/// returning `val_0 = Fold11(roots)`.
+pub(crate) fn fors_sign_compact_with<B: SignBackend>(sk: &SecretKey, j: u64, fors_idx: &[u16; FORS_K], out: &mut [u8], out_off: usize) -> [u8; N] {
     let mut roots = [[0u8; N]; FORS_K];
-    let mut raw4 = [[0u8; N]; 4];
-    let mut leaf4 = [[0u8; N]; 4];
+    let p = sk.public_seed();
 
-    for i in 0..FORS_K {
+    let mut i = 0usize;
+    while i < FORS_K {
         let i_u8 = i as u8;
-        let target = usize::from(fors_idx[i]);
-        let mut stack = MerkleStack::<FORS_A>::new();
+        let target = fors_idx[i] as usize;
+        let mut slots = [[0u8; N]; FORS_A];
+        let mut tree_root = [0u8; N];
 
-        for q in 0..(FORS_T / 4) {
+        let mut q = 0usize;
+        while q < FORS_T / 4 {
             let base_leaf = q * 4;
-            sk.fors_prf_range(false, j, i_u8, (q * 2) as u16, &mut raw4);
-            pub_oc.compress_chains_16_strided_trunc16(&raw4, t_fors_leaf(j, i_u8, base_leaf as u16), 1, 1, &mut leaf4);
-            for lane in 0..4 {
+            let raw4 = sk.fors_prf_4_with::<B>(j, i_u8, (q * 2) as u16);
+            let leaf4 = B::fors_leaves_4(p, &raw4, t_fors_leaf(j, i_u8, base_leaf as u16));
+            let mut lane = 0usize;
+            while lane < 4 {
                 let leaf = base_leaf + lane;
                 if leaf == target {
-                    fors_out[i * N..(i + 1) * N].copy_from_slice(&raw4[lane]);
+                    write_node16(out, out_off + i * N, &raw4[lane]);
                 }
-                stack.push(
-                    pub_oc,
-                    leaf,
-                    leaf4[lane],
-                    |h, u| t_fors_node(j, i_u8, h as u8, u as u16),
-                    |h, u, node| {
-                        if h < FORS_A && u == ((target >> h) ^ 1) {
-                            let auth_off = FORS_K * N + (h * FORS_K + i) * N;
-                            fors_out[auth_off..auth_off + N].copy_from_slice(node);
-                        }
-                    },
-                );
+                merkle_push_fors::<B>(p, j, i, target, leaf, leaf4[lane], &mut slots, &mut tree_root, out, out_off);
+                lane += 1;
             }
+            q += 1;
         }
-        roots[i] = stack.root();
+        roots[i] = tree_root;
+        i += 1;
     }
-    wipe_nodes(&mut raw4);
 
-    fold11(pub_oc, j, &roots)
+    fold11_with::<B>(p, j, &roots)
 }

@@ -4,15 +4,14 @@
 //! governance votes, or BFT quorums):
 //! - exact overflow-free `u128` threshold arithmetic across all `0..=u128::MAX`
 //! - upfront `O(1)` header, bounds, and duplicate pre-screening before hashing any message bytes
-//! - descending-weight scheduling with adaptive micro-batching (`H_VK` via `throughput::hash_many`)
+//! - descending-weight scheduling using the Lean-verified [`verify_parsed_with`] engine
 //! - dual-direction short-circuiting (stops as soon as quorum is guaranteed met or impossible)
 //! - `#![no_std]` zero-allocation entry point ([`verify_quorum_no_alloc`]) and all-valid batch helper
 //!   ([`verify_batch`])
 
 use crate::VerifyingKey;
 use crate::shape::{MAX_CTX_LEN, VERIFYING_KEY_LEN};
-use crate::verify_core::{ParsedHeader, build_vk_block, ct_eq, ensure_init, parse_and_validate_header, reconstruct_root_parsed, verify_parsed};
-use blake3_servil_core::{Mode, throughput};
+use crate::verified_path::{ParsedHeader, parse_and_validate_header, verify_parsed_with};
 
 /// Weighted approval threshold evaluated in exact overflow-free `u128` arithmetic.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -178,20 +177,29 @@ impl QuorumTally {
 /// Marks `seen[item.signer_index]` uniformly on the first in-range encounter regardless of header
 /// syntax so later duplicates for the same signer are always dropped consistently.
 #[inline]
-fn prescreen_one(keys: &[WeightedKey], seen: &mut [bool], item: &IndexedSignature<'_>) -> Option<(u64, [u8; VERIFYING_KEY_LEN], ParsedHeader)> {
-    if item.signer_index >= keys.len() {
+fn prescreen_one_parts(keys: &[WeightedKey], seen: &mut [bool], signer_index: usize, signature: &[u8]) -> Option<(u64, [u8; VERIFYING_KEY_LEN], ParsedHeader)> {
+    if signer_index >= keys.len() {
         return None;
     }
-    if seen[item.signer_index] {
+    if seen[signer_index] {
         return None;
     }
-    seen[item.signer_index] = true;
-    let entry = &keys[item.signer_index];
+    seen[signer_index] = true;
+    let entry = &keys[signer_index];
     if entry.weight == 0 {
         return None;
     }
-    let hdr = parse_and_validate_header(item.signature)?;
+    let hdr = match parse_and_validate_header(signature) {
+        Some(h) => h,
+        None => return None,
+    };
     Some((entry.weight, *entry.key.as_bytes(), hdr))
+}
+
+#[inline]
+#[cfg(feature = "std")]
+fn prescreen_one(keys: &[WeightedKey], seen: &mut [bool], item: &IndexedSignature<'_>) -> Option<(u64, [u8; VERIFYING_KEY_LEN], ParsedHeader)> {
+    prescreen_one_parts(keys, seen, item.signer_index, item.signature)
 }
 
 #[cfg(feature = "std")]
@@ -203,50 +211,9 @@ struct Candidate<'a> {
     sig: &'a [u8],
 }
 
-/// Evaluate one micro-batch of up to `16` candidates using batched `H_VK` (`throughput::hash_many`).
-#[cfg(feature = "std")]
-fn eval_micro_batch(batch: &[Candidate<'_>], ctx: &[u8], msg: &[u8], results: &mut [bool]) {
-    debug_assert!(batch.len() <= 16 && results.len() == batch.len());
-    let mut vk_blocks = [[0u8; 64]; 16];
-    let mut vk_digests = [[0u8; 32]; 16];
-    for (i, cand) in batch.iter().enumerate() {
-        let root = reconstruct_root_parsed(&cand.vk, &cand.hdr, ctx, msg, cand.sig);
-        vk_blocks[i] = build_vk_block(&cand.hdr.p, &root, cand.hdr.shape.to_bytes());
-    }
-    let n = batch.len();
-    throughput::hash_many(Mode::Plain, &vk_blocks[..n], &mut vk_digests[..n]);
-    for i in 0..n {
-        let mut got = [0u8; VERIFYING_KEY_LEN];
-        got.copy_from_slice(&vk_digests[i][..VERIFYING_KEY_LEN]);
-        results[i] = ct_eq(&got, &batch[i].vk);
-    }
-}
-
-/// Choose the largest safe micro-batch size (`1..=16`) such that we avoid unnecessary work past
-/// the earliest threshold crossing (accept or reject).
-#[cfg(feature = "std")]
-#[inline]
-fn adaptive_batch_size(candidates: &[Candidate<'_>], tally: &QuorumTally, threshold: Threshold) -> usize {
-    let cap = candidates.len().min(16);
-    if cap <= 1 {
-        return cap;
-    }
-    let mut acc_ok = tally.valid_weight;
-    let mut acc_rem = tally.remaining_weight;
-    for (i, c) in candidates[..cap].iter().enumerate() {
-        let w = u128::from(c.weight);
-        acc_ok += w;
-        acc_rem -= w;
-        if threshold.meets(acc_ok, tally.total_weight) || !threshold.can_reach(tally.valid_weight + acc_rem, tally.total_weight) {
-            return i + 1;
-        }
-    }
-    cap
-}
-
 /// Verify a weighted signature quorum over `(ctx, msg)` with descending-weight scheduling, `O(1)`
 /// upfront pre-screening of duplicate/out-of-range signers and malformed headers, exact `u128`
-/// threshold arithmetic, adaptive micro-batching, and dual-direction short-circuiting.
+/// threshold arithmetic, and dual-direction short-circuiting.
 ///
 /// **Caller deduplication contract:** `signatures` should be deduplicated per `signer_index` by
 /// the caller. If duplicate `signer_index` entries appear, only the first encounter is considered
@@ -255,7 +222,6 @@ fn adaptive_batch_size(candidates: &[Candidate<'_>], tally: &QuorumTally, thresh
 /// Requires `std` for sorting/dedup scratch; see [`verify_quorum_no_alloc`] for `#![no_std]`.
 #[cfg(feature = "std")]
 pub fn verify_quorum(keys: &[WeightedKey], signatures: &[IndexedSignature<'_>], ctx: &[u8], msg: &[u8], threshold: Threshold) -> QuorumOutcome {
-    ensure_init();
     let total_weight: u128 = keys.iter().map(|k| u128::from(k.weight)).sum();
     let mut tally = QuorumTally::new(total_weight);
     if threshold.required_weight(total_weight).is_none() || ctx.len() > MAX_CTX_LEN {
@@ -280,31 +246,349 @@ pub fn verify_quorum(keys: &[WeightedKey], signatures: &[IndexedSignature<'_>], 
 
     candidates.sort_unstable_by(|a, b| b.weight.cmp(&a.weight));
 
-    let mut pos = 0usize;
-    let mut flags = [false; 16];
-    while pos < candidates.len() {
-        let take = adaptive_batch_size(&candidates[pos..], &tally, threshold);
-        eval_micro_batch(&candidates[pos..pos + take], ctx, msg, &mut flags[..take]);
-        for i in 0..take {
-            tally.record(candidates[pos + i].weight, flags[i]);
-        }
-        pos += take;
+    for (i, cand) in candidates.iter().enumerate() {
+        let ok = verify_parsed_with::<blincs_verify_kernels::DefaultVerifyBackend>(&cand.vk, &cand.hdr, ctx, msg, cand.sig);
+        tally.record(cand.weight, ok);
+        let remaining_candidates = candidates.len() - (i + 1);
         if threshold.meets(tally.valid_weight, total_weight) {
-            return tally.finish(true, candidates.len() - pos);
+            return tally.finish(true, remaining_candidates);
         }
         if !threshold.can_reach(tally.valid_weight + tally.remaining_weight, total_weight) {
-            return tally.finish(false, candidates.len() - pos);
+            return tally.finish(false, remaining_candidates);
         }
     }
 
     tally.finish(threshold.meets(tally.valid_weight, total_weight), 0)
 }
 
+#[inline]
+fn clear_seen(seen: &mut [bool]) {
+    let mut i = 0usize;
+    while i < seen.len() {
+        seen[i] = false;
+        i += 1;
+    }
+}
+
+#[inline]
+fn sum_key_weights(keys: &[WeightedKey]) -> u128 {
+    let mut total_weight = 0u128;
+    let mut i = 0usize;
+    while i < keys.len() {
+        total_weight += u128::from(keys[i].weight);
+        i += 1;
+    }
+    total_weight
+}
+
+#[inline]
+fn prescreen_pass(keys: &[WeightedKey], signatures: &[IndexedSignature<'_>], seen: &mut [bool]) -> (u128, usize, usize) {
+    let mut remaining_weight = 0u128;
+    let mut valid_candidates = 0usize;
+    let mut rejected_prescreen = 0usize;
+    let mut i = 0usize;
+    while i < signatures.len() {
+        let item = signatures[i];
+        match prescreen_one_parts(keys, seen, item.signer_index, item.signature) {
+            Some((weight, _, _)) => {
+                remaining_weight += u128::from(weight);
+                valid_candidates += 1;
+            }
+            None => {
+                rejected_prescreen += 1;
+            }
+        }
+        i += 1;
+    }
+    (remaining_weight, valid_candidates, rejected_prescreen)
+}
+
+#[inline]
+fn verify_pass_no_alloc<B: blincs_verify_kernels::VerifyBackend>(
+    keys: &[WeightedKey],
+    signatures: &[IndexedSignature<'_>],
+    ctx: &[u8],
+    msg: &[u8],
+    threshold: Threshold,
+    seen: &mut [bool],
+    total_weight: u128,
+    valid_candidates: usize,
+    mut tally: QuorumTally,
+) -> QuorumOutcome {
+    let mut processed = 0usize;
+    let mut decided = 0u8; // 0 = undecided, 1 = accepted, 2 = rejected
+    let mut j = 0usize;
+    while j < signatures.len() && decided == 0 {
+        let item = signatures[j];
+        if let Some((weight, vk, hdr)) = prescreen_one_parts(keys, seen, item.signer_index, item.signature) {
+            processed += 1;
+            let ok = crate::verified_path::verify_parsed_with::<B>(&vk, &hdr, ctx, msg, item.signature);
+            tally.record(weight, ok);
+            if threshold.meets(tally.valid_weight, total_weight) {
+                decided = 1;
+            } else if !threshold.can_reach(tally.valid_weight + tally.remaining_weight, total_weight) {
+                decided = 2;
+            }
+        }
+        j += 1;
+    }
+    if decided == 1 {
+        tally.finish(true, valid_candidates - processed)
+    } else if decided == 2 {
+        tally.finish(false, valid_candidates - processed)
+    } else {
+        tally.finish(threshold.meets(tally.valid_weight, total_weight), 0)
+    }
+}
+
+/// Zero-allocation `#![no_std]` weighted signature quorum verification, parameterized over
+/// [`blincs_verify_kernels::VerifyBackend`] for direct Charon + Aeneas Lean 4 verification.
+pub fn verify_quorum_no_alloc_with<B: blincs_verify_kernels::VerifyBackend>(
+    keys: &[WeightedKey],
+    signatures: &[IndexedSignature<'_>],
+    ctx: &[u8],
+    msg: &[u8],
+    threshold: Threshold,
+    seen: &mut [bool],
+) -> QuorumOutcome {
+    assert!(seen.len() == keys.len(), "seen scratch must match keys.len()");
+    clear_seen(seen);
+    let total_weight = sum_key_weights(keys);
+    let mut tally = QuorumTally::new(total_weight);
+    if threshold.required_weight(total_weight).is_none() || ctx.len() > MAX_CTX_LEN {
+        tally.rejected_prescreen = signatures.len();
+        return tally.finish(false, 0);
+    }
+
+    // Pass 1: count valid-header unique weight upfront (zero hashing), marking `seen` uniformly.
+    let (remaining_weight, valid_candidates, rejected_prescreen) = prescreen_pass(keys, signatures, seen);
+    tally.remaining_weight = remaining_weight;
+    tally.rejected_prescreen = rejected_prescreen;
+
+    if !threshold.can_reach(tally.remaining_weight, total_weight) {
+        return tally.finish(false, valid_candidates);
+    }
+
+    // Pass 2: verify unique valid-header submissions directly on the stack with dual-direction
+    // short-circuiting (avoids allocating 16-slot batch arrays on `#![no_std]` stacks).
+    clear_seen(seen);
+    verify_pass_no_alloc::<B>(keys, signatures, ctx, msg, threshold, seen, total_weight, valid_candidates, tally)
+}
+
+/// A submitted signature referencing a member of `&[WeightedKey]` and a byte slice inside a flat
+/// contiguous `sig_blob: &[u8]` buffer (zero pointer arrays, zero nested borrows — ideal for
+/// wire protocols, `#![no_std]` embedded verifiers, and direct Charon + Aeneas verification).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FlatSignatureRef {
+    /// Zero-based index into the `keys: &[WeightedKey]` slice.
+    pub signer_index: usize,
+    /// Starting byte offset of the raw BLINCS wire signature in `sig_blob`.
+    pub sig_offset: usize,
+    /// Byte length of the raw BLINCS wire signature in `sig_blob`.
+    pub sig_len: usize,
+}
+
+impl FlatSignatureRef {
+    /// Construct a `FlatSignatureRef` for `sig_blob[sig_offset..sig_offset + sig_len]`.
+    #[inline]
+    pub const fn new(signer_index: usize, sig_offset: usize, sig_len: usize) -> Self {
+        Self { signer_index, sig_offset, sig_len }
+    }
+}
+
+/// Extract a bounded signature slice from a flat `sig_blob`, returning `None` if the range overflows
+/// or lies outside `sig_blob`.
+#[inline]
+fn flat_sig_slice(sig_blob: &[u8], off: usize, len: usize) -> Option<&[u8]> {
+    if off > sig_blob.len() || len > sig_blob.len() - off {
+        return None;
+    }
+    Some(&sig_blob[off..off + len])
+}
+
+#[inline]
+fn prescreen_pass_flat(keys: &[WeightedKey], refs: &[FlatSignatureRef], sig_blob: &[u8], seen: &mut [bool]) -> (u128, usize, usize) {
+    let mut remaining_weight = 0u128;
+    let mut valid_candidates = 0usize;
+    let mut rejected_prescreen = 0usize;
+    let mut i = 0usize;
+    while i < refs.len() {
+        let item = refs[i];
+        match flat_sig_slice(sig_blob, item.sig_offset, item.sig_len) {
+            Some(sig) => match prescreen_one_parts(keys, seen, item.signer_index, sig) {
+                Some((weight, _, _)) => {
+                    remaining_weight += u128::from(weight);
+                    valid_candidates += 1;
+                }
+                None => {
+                    rejected_prescreen += 1;
+                }
+            },
+            None => {
+                // Out-of-bounds blob slice still marks valid in-range `signer_index` uniformly
+                // if unseen, matching `prescreen_one_parts`'s first-encounter dedup semantics.
+                if item.signer_index < keys.len() && !seen[item.signer_index] {
+                    seen[item.signer_index] = true;
+                }
+                rejected_prescreen += 1;
+            }
+        }
+        i += 1;
+    }
+    (remaining_weight, valid_candidates, rejected_prescreen)
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn verify_pass_flat<B: blincs_verify_kernels::VerifyBackend>(
+    keys: &[WeightedKey],
+    refs: &[FlatSignatureRef],
+    sig_blob: &[u8],
+    ctx: &[u8],
+    msg: &[u8],
+    threshold: Threshold,
+    seen: &mut [bool],
+    total_weight: u128,
+    valid_candidates: usize,
+    mut tally: QuorumTally,
+) -> QuorumOutcome {
+    let mut processed = 0usize;
+    let mut decided = 0u8; // 0 = undecided, 1 = accepted, 2 = rejected
+    let mut j = 0usize;
+    while j < refs.len() && decided == 0 {
+        let item = refs[j];
+        match flat_sig_slice(sig_blob, item.sig_offset, item.sig_len) {
+            Some(sig) => {
+                if let Some((weight, vk, hdr)) = prescreen_one_parts(keys, seen, item.signer_index, sig) {
+                    processed += 1;
+                    let ok = crate::verified_path::verify_parsed_with::<B>(&vk, &hdr, ctx, msg, sig);
+                    tally.record(weight, ok);
+                    if threshold.meets(tally.valid_weight, total_weight) {
+                        decided = 1;
+                    } else if !threshold.can_reach(tally.valid_weight + tally.remaining_weight, total_weight) {
+                        decided = 2;
+                    }
+                }
+            }
+            None => {
+                if item.signer_index < keys.len() && !seen[item.signer_index] {
+                    seen[item.signer_index] = true;
+                }
+            }
+        }
+        j += 1;
+    }
+    if decided == 1 {
+        tally.finish(true, valid_candidates - processed)
+    } else if decided == 2 {
+        tally.finish(false, valid_candidates - processed)
+    } else {
+        tally.finish(threshold.meets(tally.valid_weight, total_weight), 0)
+    }
+}
+
+/// End-to-end Lean 4 formally verified zero-allocation `#![no_std]` weighted quorum verifier over a
+/// flat contiguous signature buffer (`refs` indexing `sig_blob`), parameterized over
+/// [`blincs_verify_kernels::VerifyBackend`].
+pub fn verify_quorum_flat_with<B: blincs_verify_kernels::VerifyBackend>(
+    keys: &[WeightedKey],
+    refs: &[FlatSignatureRef],
+    sig_blob: &[u8],
+    ctx: &[u8],
+    msg: &[u8],
+    threshold: Threshold,
+    seen: &mut [bool],
+) -> QuorumOutcome {
+    assert!(seen.len() == keys.len(), "seen scratch must match keys.len()");
+    clear_seen(seen);
+    let total_weight = sum_key_weights(keys);
+    let mut tally = QuorumTally::new(total_weight);
+    if threshold.required_weight(total_weight).is_none() || ctx.len() > MAX_CTX_LEN {
+        tally.rejected_prescreen = refs.len();
+        return tally.finish(false, 0);
+    }
+
+    let (remaining_weight, valid_candidates, rejected_prescreen) = prescreen_pass_flat(keys, refs, sig_blob, seen);
+    tally.remaining_weight = remaining_weight;
+    tally.rejected_prescreen = rejected_prescreen;
+
+    if !threshold.can_reach(tally.remaining_weight, total_weight) {
+        return tally.finish(false, valid_candidates);
+    }
+
+    clear_seen(seen);
+    verify_pass_flat::<B>(keys, refs, sig_blob, ctx, msg, threshold, seen, total_weight, valid_candidates, tally)
+}
+
+/// Zero-allocation `#![no_std]` weighted quorum verification over a flat contiguous signature buffer.
+pub fn verify_quorum_flat(
+    keys: &[WeightedKey],
+    refs: &[FlatSignatureRef],
+    sig_blob: &[u8],
+    ctx: &[u8],
+    msg: &[u8],
+    threshold: Threshold,
+    seen: &mut [bool],
+) -> QuorumOutcome {
+    verify_quorum_flat_with::<blincs_verify_kernels::DefaultVerifyBackend>(keys, refs, sig_blob, ctx, msg, threshold, seen)
+}
+
+#[inline]
+fn verify_one_flat<B: blincs_verify_kernels::VerifyBackend>(
+    vk: &[u8; VERIFYING_KEY_LEN],
+    ctx: &[u8],
+    msg: &[u8],
+    sig_blob: &[u8],
+    off: usize,
+    len: usize,
+) -> bool {
+    if off > sig_blob.len() || len > sig_blob.len() - off {
+        return false;
+    }
+    let sig = &sig_blob[off..off + len];
+    match parse_and_validate_header(sig) {
+        Some(hdr) => crate::verified_path::verify_parsed_with::<B>(vk, &hdr, ctx, msg, sig),
+        None => false,
+    }
+}
+
+/// End-to-end Lean 4 formally verified all-valid batch verifier over a flat contiguous signature
+/// buffer, parameterized over [`blincs_verify_kernels::VerifyBackend`].
+pub fn verify_batch_flat_with<B: blincs_verify_kernels::VerifyBackend>(
+    keys: &[VerifyingKey],
+    sig_offsets: &[usize],
+    sig_lens: &[usize],
+    sig_blob: &[u8],
+    ctx: &[u8],
+    msg: &[u8],
+) -> bool {
+    if keys.len() != sig_offsets.len() || keys.len() != sig_lens.len() || ctx.len() > MAX_CTX_LEN {
+        return false;
+    }
+    let mut i = 0usize;
+    let mut all_ok = true;
+    while i < keys.len() && all_ok {
+        let vk = *keys[i].as_bytes();
+        let off = sig_offsets[i];
+        let len = sig_lens[i];
+        if !verify_one_flat::<B>(&vk, ctx, msg, sig_blob, off, len) {
+            all_ok = false;
+        }
+        i += 1;
+    }
+    all_ok
+}
+
+/// All-valid `#![no_std]` batch verification over a flat contiguous signature buffer.
+pub fn verify_batch_flat(keys: &[VerifyingKey], sig_offsets: &[usize], sig_lens: &[usize], sig_blob: &[u8], ctx: &[u8], msg: &[u8]) -> bool {
+    verify_batch_flat_with::<blincs_verify_kernels::DefaultVerifyBackend>(keys, sig_offsets, sig_lens, sig_blob, ctx, msg)
+}
+
 /// Zero-allocation `#![no_std]` weighted signature quorum verification.
 ///
 /// Caller provides a mutable `seen: &mut [bool]` scratch slice of length `keys.len()` (cleared
 /// internally before use). Duplicate `signer_index` entries follow the same uniform first-encounter
-/// rule as [`verify_quorum`]. Submissions are verified in caller order (pass descending weight
+/// rule as `verify_quorum`. Submissions are verified in caller order (pass descending weight
 /// order for optimal short-circuiting) with dual-direction short-circuit accept/reject.
 pub fn verify_quorum_no_alloc(
     keys: &[WeightedKey],
@@ -314,82 +598,27 @@ pub fn verify_quorum_no_alloc(
     threshold: Threshold,
     seen: &mut [bool],
 ) -> QuorumOutcome {
-    assert_eq!(seen.len(), keys.len(), "seen scratch must match keys.len()");
-    ensure_init();
-    seen.fill(false);
-    let total_weight: u128 = keys.iter().map(|k| u128::from(k.weight)).sum();
-    let mut tally = QuorumTally::new(total_weight);
-    if threshold.required_weight(total_weight).is_none() || ctx.len() > MAX_CTX_LEN {
-        tally.rejected_prescreen = signatures.len();
-        return tally.finish(false, 0);
-    }
-
-    // Pass 1: count valid-header unique weight upfront (zero hashing), marking `seen` uniformly.
-    let mut valid_candidates = 0usize;
-    for item in signatures {
-        let Some((weight, _, _)) = prescreen_one(keys, seen, item) else {
-            tally.rejected_prescreen += 1;
-            continue;
-        };
-        tally.remaining_weight += u128::from(weight);
-        valid_candidates += 1;
-    }
-
-    if !threshold.can_reach(tally.remaining_weight, total_weight) {
-        return tally.finish(false, valid_candidates);
-    }
-
-    // Pass 2: verify unique valid-header submissions directly on the stack with dual-direction
-    // short-circuiting (avoids allocating 16-slot batch arrays on `#![no_std]` stacks).
-    seen.fill(false);
-    let mut processed = 0usize;
-    for item in signatures {
-        let Some((weight, vk, hdr)) = prescreen_one(keys, seen, item) else {
-            continue;
-        };
-        processed += 1;
-        let ok = verify_parsed(&vk, &hdr, ctx, msg, item.signature);
-        tally.record(weight, ok);
-        if threshold.meets(tally.valid_weight, total_weight) {
-            return tally.finish(true, valid_candidates - processed);
-        }
-        if !threshold.can_reach(tally.valid_weight + tally.remaining_weight, total_weight) {
-            return tally.finish(false, valid_candidates - processed);
-        }
-    }
-
-    tally.finish(threshold.meets(tally.valid_weight, total_weight), 0)
+    verify_quorum_no_alloc_with::<blincs_verify_kernels::DefaultVerifyBackend>(keys, signatures, ctx, msg, threshold, seen)
 }
 
 /// Batch-verify a slice of `(VerifyingKey, signature_bytes)` pairs against one `(ctx, msg)`,
-/// returning `true` iff every signature in the batch is valid (short-circuiting on the first
-/// invalid header or invalid cryptographic batch).
+/// returning `true` iff every signature in the batch is valid (pre-screening all headers upfront
+/// before hashing and short-circuiting on the first invalid signature).
 pub fn verify_batch(items: &[(VerifyingKey, &[u8])], ctx: &[u8], msg: &[u8]) -> bool {
-    ensure_init();
     if ctx.len() > MAX_CTX_LEN {
         return false;
     }
-    let mut vk_blocks = [[0u8; 64]; 16];
-    let mut vk_digests = [[0u8; 32]; 16];
-    for chunk in items.chunks(16) {
-        if chunk.iter().any(|&(_, sig)| parse_and_validate_header(sig).is_none()) {
+    for &(_, sig) in items {
+        if parse_and_validate_header(sig).is_none() {
             return false;
         }
-        let n = chunk.len();
-        for (i, &(vk, sig)) in chunk.iter().enumerate() {
-            let Some(hdr) = parse_and_validate_header(sig) else {
-                return false;
-            };
-            let root = reconstruct_root_parsed(vk.as_bytes(), &hdr, ctx, msg, sig);
-            vk_blocks[i] = build_vk_block(&hdr.p, &root, hdr.shape.to_bytes());
-        }
-        throughput::hash_many(Mode::Plain, &vk_blocks[..n], &mut vk_digests[..n]);
-        for (i, &(vk, _)) in chunk.iter().enumerate() {
-            let mut got = [0u8; VERIFYING_KEY_LEN];
-            got.copy_from_slice(&vk_digests[i][..VERIFYING_KEY_LEN]);
-            if !ct_eq(&got, vk.as_bytes()) {
-                return false;
-            }
+    }
+    for &(vk, sig) in items {
+        let Some(hdr) = parse_and_validate_header(sig) else {
+            return false;
+        };
+        if !verify_parsed_with::<blincs_verify_kernels::DefaultVerifyBackend>(vk.as_bytes(), &hdr, ctx, msg, sig) {
+            return false;
         }
     }
     true

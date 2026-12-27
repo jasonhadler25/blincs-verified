@@ -1,18 +1,20 @@
 //! Option 3 + SME2-Contiguous Design X protocol parameters & shape-bound `SecretKey`
 //! (strictly Volatile side: `has_e_hi = false`; unified verifier in `blincs-verify` handles all shapes).
 
+#[cfg(feature = "std")]
 use blake3_servil_core::Mode;
-use blake3_servil_core::throughput::TreeHasher;
+#[cfg(feature = "std")]
+use blake3_servil_core::throughput::Compressor;
+#[cfg(feature = "std")]
+pub(crate) use blincs_verify_kernels::VerifyBackend;
+pub(crate) use blincs_verify_kernels::{DefaultStreamHasher, DefaultVerifyBackend, SignBackend, StreamHasher};
 
-#[cfg(feature = "glitch-hardening")]
-pub(crate) use blincs_verify::__internal::ct_eq_slice;
 pub(crate) use blincs_verify::__internal::{
-    T_H_SALT_IN, T_H_SALT_OUT, T_PK_SEED, T_SK_PRF, T_SK_TREE, compress_at_16, compute_vk, ct_eq, derive_k_msg, derive_x, ensure_init, fold11, framed_hasher,
-    hash_framed_slice, parse_and_validate_header, parse_selector, quadfold64, t_fors_leaf, t_fors_node, t_fors_prf, t_ht_node, t_wots_chain, t_wots_prf,
-    verify_core_from_x, wots_mt_unrank,
+    T_H_SALT_IN, T_H_SALT_OUT, T_PK_SEED, T_SK_PRF, T_SK_TREE, compute_vk_with, derive_k_msg_with, derive_x_with, fold11_with, hash_d_msg_framed_with,
+    parse_and_validate_header, parse_selector, quadfold64_with, t_fors_leaf, t_fors_node, t_fors_prf, t_ht_node, t_wots_chain, t_wots_prf, wots_mt_unrank,
 };
 #[cfg(feature = "std")]
-pub(crate) use blincs_verify::__internal::{t_wots_fold, walk_ht_path};
+pub(crate) use blincs_verify::__internal::{t_wots_fold, walk_ht_path_with};
 pub(crate) use blincs_verify::{
     BASE_HEADER_LEN, FORS_A, FORS_K, FORS_SECTION_LEN, FORS_T, KEY_LEN, MAX_CTX_LEN, N, SALT_LEN, Shape, VERIFYING_KEY_LEN, VOLATILE_SIG_LEN, WOTS_LAYER_LEN,
     WOTS_LEN, WOTS_STEPS,
@@ -55,7 +57,7 @@ impl core::fmt::Display for InvalidHostShape {
 impl core::error::Error for InvalidHostShape {}
 
 /// Validate that `shape` is acceptable for the strictly Volatile host signer.
-#[cfg(feature = "std")]
+#[cfg_attr(not(feature = "std"), allow(dead_code))]
 #[inline]
 pub(crate) const fn validate_host_shape(shape: Shape) -> Result<(), InvalidHostShape> {
     if shape.has_e_hi() {
@@ -72,21 +74,52 @@ pub(crate) const fn validate_host_shape(shape: Shape) -> Result<(), InvalidHostS
     Ok(())
 }
 
-/// Best-effort in-memory secret byte wipe without `unsafe` or external crates.
-///
-/// Overwrites `buf` with zeros and passes the mutable slice through `core::hint::black_box` to
-/// discourage dead-store elimination on heap/TLS buffers. Note: without `unsafe` volatile writes
-/// or hardware memory encryption, compiler register/stack spills are not guaranteed to be erased.
+/// Crash-only fail-stop on detected signing integrity faults (hardware corruption or code bug).
+/// Aborts unconditionally under `std` with zero I/O (never catchable by `catch_unwind`) and
+/// panics into the target `#[panic_handler]` on `#![no_std]` builds.
+macro_rules! fail_stop {
+    ($msg:literal) => {{
+        #[cfg(feature = "std")]
+        ::std::process::abort();
+        #[cfg(not(feature = "std"))]
+        panic!($msg);
+    }};
+}
+pub(crate) use fail_stop;
+
+/// Constant-time byte-slice equality check (returns `false` immediately on length mismatch).
 #[inline]
-pub(crate) fn wipe_bytes(buf: &mut [u8]) {
-    buf.fill(0);
-    core::hint::black_box(buf);
+pub(crate) fn ct_eq_bytes(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    let mut i = 0usize;
+    while i < a.len() {
+        diff |= a[i] ^ b[i];
+        i += 1;
+    }
+    let diff = core::hint::black_box(diff);
+    diff == 0
 }
 
-/// Best-effort wipe of a slice of 16-byte secret nodes.
-#[inline]
-pub(crate) fn wipe_nodes(nodes: &mut [[u8; N]]) {
-    wipe_bytes(nodes.as_flattened_mut());
+/// Copy 16 bytes into `out[off..off + 16]` without nested mutable slice borrows (Aeneas-clean).
+#[inline(always)]
+pub(crate) fn write_node16(out: &mut [u8], off: usize, node: &[u8; N]) {
+    let mut i = 0usize;
+    while i < N {
+        out[off + i] = node[i];
+        i += 1;
+    }
+}
+
+/// Pack two 16-byte nodes into a 32-byte parent-hash input block.
+#[inline(always)]
+pub(crate) fn pack_pair16(a: &[u8; N], b: &[u8; N]) -> [u8; 32] {
+    [
+        a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9], a[10], a[11], a[12], a[13], a[14], a[15], b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+        b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15],
+    ]
 }
 
 /// Canonical Volatile `[10, 10, 14]` layer heights derived from [`Shape::VOLATILE_10_10_14`].
@@ -111,8 +144,6 @@ pub(crate) const fn heap_slot(hl: usize, h: usize, u: usize) -> usize {
 }
 
 /// Shape-bound working keys derived deterministically from `(master_seed, shape4)` via `0xE:4/1/0`.
-///
-/// Clears `master_seed`, `sk_tree`, and `sk_prf` on drop via best-effort [`wipe_bytes`].
 #[derive(Clone)]
 pub(crate) struct SecretKey {
     master_seed: [u8; SEED_LEN],
@@ -122,29 +153,33 @@ pub(crate) struct SecretKey {
     sk_prf: [u8; KEY_LEN],
 }
 
-impl Drop for SecretKey {
-    fn drop(&mut self) {
-        wipe_bytes(&mut self.master_seed);
-        wipe_bytes(&mut self.sk_tree);
-        wipe_bytes(&mut self.sk_prf);
-    }
-}
-
 impl SecretKey {
-    /// Derive `(P, sk_tree, sk_prf)` from `(master_seed, shape)` using Design X `0xE:4/1/0`.
-    /// Rejects non-Volatile shapes (`has_e_hi = true`) — strictly Volatile side only.
-    pub(crate) fn derive(master_seed: [u8; SEED_LEN], shape: Shape) -> Self {
+    /// Derive `(P, sk_tree, sk_prf)` from `(master_seed, shape)` using Design X `0xE:4/1/0`
+    /// over parametric backend `B: SignBackend`. Rejects non-Volatile shapes (`has_e_hi = true`).
+    pub(crate) fn derive_with<B: SignBackend>(master_seed: [u8; SEED_LEN], shape: Shape) -> Self {
         assert!(!shape.has_e_hi(), "Volatile signer requires has_e_hi == false");
-        ensure_init();
-        let ms_th = TreeHasher::new(Mode::Keyed(&master_seed)).on_this_core();
         let s4 = shape.to_bytes();
-        let p = *ms_th.compress_at(&s4, T_PK_SEED).as_bytes();
+        let p = B::thash32_in4(&master_seed, &s4, T_PK_SEED);
         let mut p_s4 = [0u8; 36];
-        p_s4[0..32].copy_from_slice(&p);
-        p_s4[32..36].copy_from_slice(&s4);
-        let sk_tree = *ms_th.compress_at(&p_s4, T_SK_TREE).as_bytes();
-        let sk_prf = *ms_th.compress_at(&p_s4, T_SK_PRF).as_bytes();
+        let mut i = 0usize;
+        while i < 32 {
+            p_s4[i] = p[i];
+            i += 1;
+        }
+        p_s4[32] = s4[0];
+        p_s4[33] = s4[1];
+        p_s4[34] = s4[2];
+        p_s4[35] = s4[3];
+        let sk_tree = B::thash32_in36(&master_seed, &p_s4, T_SK_TREE);
+        let sk_prf = B::thash32_in36(&master_seed, &p_s4, T_SK_PRF);
         Self { master_seed, shape, p, sk_tree, sk_prf }
+    }
+
+    /// Derive `(P, sk_tree, sk_prf)` from `(master_seed, shape)` using the default backend.
+    #[cfg(feature = "std")]
+    pub(crate) fn derive(master_seed: [u8; SEED_LEN], shape: Shape) -> Self {
+        blake3_servil_core::initialize();
+        Self::derive_with::<DefaultVerifyBackend>(master_seed, shape)
     }
 
     #[inline(always)]
@@ -164,58 +199,66 @@ impl SecretKey {
 
     #[cfg(feature = "std")]
     #[inline]
-    pub(crate) fn pub_bulk(&self) -> TreeHasher {
-        TreeHasher::new(Mode::Keyed(&self.p))
+    pub(crate) fn pub_bulk(&self) -> Compressor {
+        Compressor::new(Mode::Keyed(&self.p))
     }
 
+    #[cfg(feature = "std")]
     #[inline]
-    pub(crate) fn pub_on_core(&self) -> TreeHasher {
-        TreeHasher::new(Mode::Keyed(&self.p)).on_this_core()
+    pub(crate) fn pub_on_core(&self) -> Compressor {
+        Compressor::new(Mode::Keyed(&self.p)).on_this_core()
     }
 
+    #[cfg(feature = "std")]
     #[inline]
-    fn sk_tree_hasher(&self, bulk: bool) -> TreeHasher {
-        let th = TreeHasher::new(Mode::Keyed(&self.sk_tree));
+    fn sk_tree_hasher(&self, bulk: bool) -> Compressor {
+        let th = Compressor::new(Mode::Keyed(&self.sk_tree));
         if bulk { th } else { th.on_this_core() }
     }
 
-    /// Derive `R` via 3-call `Hedged-1-NMAC` (`HPRF`) over `(ctx, message)` using `opt_rand`.
-    /// `K_in = thash(sk_prf, opt_rand, 0x3:0, 32)`
-    /// `D_salt = B3Keyed(K_in, zeros(8) || ctxFrame(ctx, message))`
-    /// `R = thash(sk_prf, D_salt || opt_rand, 0x2:0, 32)`
-    pub(crate) fn derive_salt_slice(&self, opt_rand: &[u8; SALT_LEN], ctx: &[u8], message: &[u8]) -> [u8; SALT_LEN] {
-        assert!(ctx.len() <= MAX_CTX_LEN, "BLINCS context exceeds 255 bytes");
-        let prf_th = TreeHasher::new(Mode::Keyed(&self.sk_prf)).on_this_core();
-        let k_in = *prf_th.compress_at(opt_rand, T_H_SALT_IN).as_bytes();
-        let d_salt = hash_framed_slice::<8>(&k_in, ctx, message);
-        self.finalize_salt_from_d_salt(&prf_th, &d_salt, opt_rand)
+    /// Derive `K_in = thash(sk_prf, opt_rand, 0x3:0, 32)` over parametric backend `B: SignBackend`.
+    #[inline]
+    pub(crate) fn derive_k_in_with<B: SignBackend>(&self, opt_rand: &[u8; SALT_LEN]) -> [u8; KEY_LEN] {
+        B::thash32_in32(&self.sk_prf, opt_rand, T_H_SALT_IN)
     }
 
-    /// Derive `K_in = thash(sk_prf, opt_rand, 0x3:0, 32)` for streaming 2-pass `HPRF`.
+    /// Finalize `R = thash(sk_prf, D_salt || opt_rand, 0x2:0, 32)` over parametric backend `B: SignBackend`.
     #[inline]
-    pub(crate) fn derive_k_in(&self, opt_rand: &[u8; SALT_LEN]) -> [u8; KEY_LEN] {
-        let prf_th = TreeHasher::new(Mode::Keyed(&self.sk_prf)).on_this_core();
-        *prf_th.compress_at(opt_rand, T_H_SALT_IN).as_bytes()
-    }
-
-    /// Finalize `R = thash(sk_prf, D_salt || opt_rand, 0x2:0, 32)`.
-    #[inline]
-    pub(crate) fn finalize_salt_from_d_salt(&self, prf_th: &TreeHasher, d_salt: &[u8; 32], opt_rand: &[u8; SALT_LEN]) -> [u8; SALT_LEN] {
+    pub(crate) fn finalize_salt_with<B: SignBackend>(&self, d_salt: &[u8; 32], opt_rand: &[u8; SALT_LEN]) -> [u8; SALT_LEN] {
         let mut blk64 = [0u8; 64];
-        blk64[0..32].copy_from_slice(d_salt);
-        blk64[32..64].copy_from_slice(opt_rand);
-        *prf_th.compress_at(&blk64, T_H_SALT_OUT).as_bytes()
+        let mut i = 0usize;
+        while i < 32 {
+            blk64[i] = d_salt[i];
+            blk64[32 + i] = opt_rand[i];
+            i += 1;
+        }
+        B::thash32_in64(&self.sk_prf, &blk64, T_H_SALT_OUT)
     }
 
-    /// Finalize `R` from `(d_salt, opt_rand)` creating an on-core `sk_prf` hasher.
+    /// Derive `R` via 3-call `Hedged-1-NMAC` (`HPRF`) over `(ctx, message)` using `opt_rand`
+    /// over parametric backend `B: SignBackend`.
+    pub(crate) fn derive_salt_slice_with<B: SignBackend>(&self, opt_rand: &[u8; SALT_LEN], ctx: &[u8], message: &[u8]) -> [u8; SALT_LEN] {
+        assert!(ctx.len() <= MAX_CTX_LEN, "BLINCS context exceeds 255 bytes");
+        let k_in = self.derive_k_in_with::<B>(opt_rand);
+        let d_salt = B::hash_d_salt_framed(&k_in, ctx, message);
+        self.finalize_salt_with::<B>(&d_salt, opt_rand)
+    }
+
+    /// Generate 4 consecutive 16-byte FORS leaf secrets via 2 Dual-PRF calls over backend `B`.
     #[inline]
-    pub(crate) fn finalize_salt(&self, d_salt: &[u8; 32], opt_rand: &[u8; SALT_LEN]) -> [u8; SALT_LEN] {
-        let prf_th = TreeHasher::new(Mode::Keyed(&self.sk_prf)).on_this_core();
-        self.finalize_salt_from_d_salt(&prf_th, d_salt, opt_rand)
+    pub(crate) fn fors_prf_4_with<B: SignBackend>(&self, j: u64, tree: u8, start_pair: u16) -> [[u8; N]; 4] {
+        B::fors_prf_4(&self.sk_tree, t_fors_prf(j, tree, start_pair))
+    }
+
+    /// Generate all 64 16-byte WOTS chain starts via 32 Dual-PRF calls over backend `B`.
+    #[inline]
+    pub(crate) fn wots_prf_64_with<B: SignBackend>(&self, layer: u8, pos: u64) -> [[u8; N]; WOTS_LEN] {
+        B::wots_prf_64(&self.sk_tree, t_wots_prf(layer, pos, 0))
     }
 
     /// Generate `out.len()` consecutive 16-byte FORS leaf secrets (`out.len()` even)
     /// starting at `(j, tree, 2 * start_pair)` via Round-0-hoisted 32 B folded Dual PRF.
+    #[cfg(feature = "std")]
     #[inline]
     pub(crate) fn fors_prf_range(&self, bulk: bool, j: u64, tree: u8, start_pair: u16, out: &mut [[u8; N]]) {
         assert_eq!(out.len() % 2, 0);
@@ -226,6 +269,7 @@ impl SecretKey {
 
     /// Generate `out.len()` consecutive 16-byte WOTS chain starts (`out.len()` even)
     /// starting at `(layer, pos_start, start_pair)` via SME2-contiguous Round-0-hoisted Dual PRF.
+    #[cfg(feature = "std")]
     #[inline]
     pub(crate) fn wots_prf_range(&self, bulk: bool, layer: u8, pos_start: u64, start_pair: u8, out: &mut [[u8; N]]) {
         assert_eq!(out.len() % 2, 0);

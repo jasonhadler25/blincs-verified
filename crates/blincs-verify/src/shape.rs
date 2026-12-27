@@ -48,9 +48,6 @@ pub const EXT_HEADER_LEN: usize = 72;
 /// Canonical Volatile `[10, 10, 14]` signature wire length (`68 + 2288 + 3*1024 + 34*16 = 5,972` B).
 pub const VOLATILE_SIG_LEN: usize = 5_972;
 
-/// Domain prefix for the unkeyed 64-byte verifying-key commitment `H_VK`.
-pub const VK_DOMAIN_PREFIX: &[u8; 12] = b"BLINCS-VK-v1";
-
 /// Mask for the low 40 bits of a position or slot index in Design X tweaks.
 pub const M40: u64 = (1u64 << 40) - 1;
 
@@ -172,7 +169,7 @@ pub struct Shape {
 impl Shape {
     /// Canonical Volatile stateless profile: `[10, 10, 14]` (`H = 34`, `has_e_hi = false`,
     /// `shape4 = 2a8a0308`, `5,972`-byte signature, `515` short-message Verify calls).
-    pub const VOLATILE_10_10_14: Self = Self::pack_const(&[10, 10, 14], false);
+    pub const VOLATILE_10_10_14: Self = Self { raw: [0x2a, 0x8a, 0x03, 0x08], d: 3, heights: [10, 10, 14, 0], total_height: 34, has_e_hi: false };
 
     /// Const constructor for compile-time validated shapes (panics on invalid geometry).
     pub const fn pack_const(heights: &[u8], has_e_hi: bool) -> Self {
@@ -241,6 +238,42 @@ impl Shape {
         let d = ((v & 3) + 1) as u8;
         let h_arr = [((v >> 2) & 0x3f) as u8, ((v >> 8) & 0x3f) as u8, ((v >> 14) & 0x3f) as u8, ((v >> 20) & 0x3f) as u8];
         Self::validate_parts(raw, d, h_arr, has_e_hi)
+    }
+
+    /// Option-returning variant of [`Self::from_bytes`] for header parsing without pulling in
+    /// `InvalidShape` error discriminants.
+    #[inline]
+    pub const fn from_bytes_opt(raw: [u8; 4]) -> Option<Self> {
+        let v = u32::from_le_bytes(raw);
+        let ver = ((v >> 27) & 0x1f) as u8;
+        if ver == 1 {
+            let has_e_hi = ((v >> 26) & 1) != 0;
+            let d = ((v & 3) + 1) as u8;
+            let h_arr = [((v >> 2) & 0x3f) as u8, ((v >> 8) & 0x3f) as u8, ((v >> 14) & 0x3f) as u8, ((v >> 20) & 0x3f) as u8];
+            let mut total: u16 = 0;
+            let mut i = 0usize;
+            while i < MAX_HT_LAYERS {
+                if i < d as usize {
+                    if h_arr[i] == 0 || h_arr[i] > MAX_LAYER_HEIGHT {
+                        return None;
+                    }
+                    total += h_arr[i] as u16;
+                } else if h_arr[i] != 0 {
+                    return None;
+                }
+                i += 1;
+            }
+            if total < MIN_TOTAL_HEIGHT as u16 || total > MAX_TOTAL_HEIGHT as u16 {
+                return None;
+            }
+            let total_height = total as u8;
+            if has_e_hi && (h_arr[0] < 18 || total_height <= h_arr[0] + 13) {
+                return None;
+            }
+            Some(Self { raw, d, heights: h_arr, total_height, has_e_hi })
+        } else {
+            None
+        }
     }
 
     /// Canonical 4-byte little-endian wire encoding of `shape4`.

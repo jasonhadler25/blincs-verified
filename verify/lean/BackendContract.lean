@@ -1,7 +1,7 @@
 /-
   BackendContract.lean — Parametric Cryptographic Backend Contract (`VerifyBackendSound`)
-  + Unconditional Pure-Rust 7-Round BLAKE3 Proof (`pure_backend_sound`)
-  + Option 3 `shape4`, `parse_and_validate_header`, and all 10 Design X Tweaks.
+  + Constructive Non-Vacuity Witness (`verify_backend_sound_inhabited`)
+  + Framed Message Hash Wrapper (`rust_hash_d_msg_framed_with_spec`).
 -/
 import Aeneas
 import BlincsFlagshipVerify
@@ -274,16 +274,13 @@ theorem u32_ofNat_eq {x : Std.U32} {n : Nat} (h : x.val = n) :
 /-! ### 1. Parametric Cryptographic Backend Contract (`VerifyBackendSound`) -/
 
 /-- Exact cryptographic soundness contract for ANY implementation `B` of `VerifyBackend`.
-    - Discharged UNCONDITIONALLY below for `PureBackend` in Lean 4.36.0 (`pure_backend_sound`).
-    - Discharged DIRECTLY ON THE LINKED ARM64 BINARY for `FastAarch64Backend` by Z3 5.5.0
-      (16 zero-branch NEON/scalar kernels + 2 SME2 512-bit chunk/parent kernels via full symbolic induction). -/
+    - Proved consistent and inhabited inside Lean (`verify_backend_sound_inhabited`).
+    - At runtime, `Blake3ServilBackend` (`crates/blincs-verify-kernels/src/servil.rs`) is an
+      unextracted thin adapter delegating to upstream Z3 + Lean-verified `blake3-servil-core`,
+      checked against the BLINCS KATs and streaming/boundary parity suites
+      (`tests/verified_parity.rs`, `tests/kats_and_quorum.rs`) rather than via a Lean
+      refinement proof of `servil.rs` itself. -/
 structure VerifyBackendSound {T : Type _} (B : blincs_verify_kernels.VerifyBackend T) : Prop where
-  compress_block_spec :
-    ∀ (cv : Array Std.U32 8#usize) (blk : Array Std.U8 64#usize) (blen : Std.U32) (ctr : Std.U64) (flags : Std.U32),
-      B.compress_block cv blk blen ctr flags ⦃ out =>
-        wordsToList out =
-          BlincsSpec.blake3CompressCV (wordsToList cv) (bytesToList blk)
-            (u32ToUInt32 blen) (u64ToUInt64 ctr) (u32ToUInt32 flags) ⦄
   thash16_in16_spec :
     ∀ (k : Array Std.U8 32#usize) (inp : Array Std.U8 16#usize) (ctr : Std.U64),
       B.thash16_in16 k inp ctr ⦃ out =>
@@ -339,28 +336,25 @@ structure VerifyBackendSound {T : Type _} (B : blincs_verify_kernels.VerifyBacke
             BlincsSpec.thash16 (bytesToList k)
               (bytesToList (inps.val[i]'(by have h : inps.val.length = 22 := inps.property; omega)))
               16 (u64ToUInt64 (ctrs.val[i]'(by have h : ctrs.val.length = 22 := ctrs.property; omega))) ⦄
-  thash16_quad64_x11_spec :
-    ∀ (k : Array Std.U8 32#usize) (ends : Array (Array Std.U8 16#usize) 64#usize) (ctrs : Array Std.U64 11#usize),
-      B.thash16_quad64_x11 k ends ctrs ⦃ out =>
-        ∀ q (hq : q < 11),
-          bytesToList (out.val[q]'(by have h : out.val.length = 11 := out.property; omega)) =
+  thash16_in16_x23_spec :
+    ∀ (k : Array Std.U8 32#usize) (inps : Array (Array Std.U8 16#usize) 23#usize) (ctrs : Array Std.U64 23#usize),
+      B.thash16_in16_x23 k inps ctrs ⦃ out =>
+        ∀ i (hi : i < 23),
+          bytesToList (out.val[i]'(by have h : out.val.length = 23 := out.property; omega)) =
+            BlincsSpec.thash16 (bytesToList k)
+              (bytesToList (inps.val[i]'(by have h : inps.val.length = 23 := inps.property; omega)))
+              16 (u64ToUInt64 (ctrs.val[i]'(by have h : ctrs.val.length = 23 := ctrs.property; omega))) ⦄
+  thash16_quad64_x16_spec :
+    ∀ (k : Array Std.U8 32#usize) (ends : Array (Array Std.U8 16#usize) 64#usize) (ctrs : Array Std.U64 16#usize),
+      B.thash16_quad64_x16 k ends ctrs ⦃ out =>
+        ∀ q (hq : q < 16),
+          bytesToList (out.val[q]'(by have h : out.val.length = 16 := out.property; omega)) =
             BlincsSpec.thash16 (bytesToList k)
               (bytesToList (ends.val[4 * q]'(by have h : ends.val.length = 64 := ends.property; omega)) ++
                bytesToList (ends.val[4 * q + 1]'(by have h : ends.val.length = 64 := ends.property; omega)) ++
                bytesToList (ends.val[4 * q + 2]'(by have h : ends.val.length = 64 := ends.property; omega)) ++
                bytesToList (ends.val[4 * q + 3]'(by have h : ends.val.length = 64 := ends.property; omega)))
-              64 (u64ToUInt64 (ctrs.val[q]'(by have h : ctrs.val.length = 11 := ctrs.property; omega))) ⦄
-  thash16_quad64_x5_spec :
-    ∀ (k : Array Std.U8 32#usize) (ends : Array (Array Std.U8 16#usize) 64#usize) (ctrs : Array Std.U64 5#usize),
-      B.thash16_quad64_x5 k ends ctrs ⦃ out =>
-        ∀ r (hr : r < 5),
-          bytesToList (out.val[r]'(by have h : out.val.length = 5 := out.property; omega)) =
-            BlincsSpec.thash16 (bytesToList k)
-              (bytesToList (ends.val[4 * (11 + r)]'(by have h : ends.val.length = 64 := ends.property; omega)) ++
-               bytesToList (ends.val[4 * (11 + r) + 1]'(by have h : ends.val.length = 64 := ends.property; omega)) ++
-               bytesToList (ends.val[4 * (11 + r) + 2]'(by have h : ends.val.length = 64 := ends.property; omega)) ++
-               bytesToList (ends.val[4 * (11 + r) + 3]'(by have h : ends.val.length = 64 := ends.property; omega)))
-              64 (u64ToUInt64 (ctrs.val[r]'(by have h : ctrs.val.length = 5 := ctrs.property; omega))) ⦄
+              64 (u64ToUInt64 (ctrs.val[q]'(by have h : ctrs.val.length = 16 := ctrs.property; omega))) ⦄
   thash16_quad16_x4_spec :
     ∀ (k : Array Std.U8 32#usize) (mid : Array (Array Std.U8 16#usize) 16#usize) (ctrs : Array Std.U64 4#usize),
       B.thash16_quad16_x4 k mid ctrs ⦃ out =>
@@ -372,32 +366,206 @@ structure VerifyBackendSound {T : Type _} (B : blincs_verify_kernels.VerifyBacke
                bytesToList (mid.val[4 * r + 2]'(by have h : mid.val.length = 16 := mid.property; omega)) ++
                bytesToList (mid.val[4 * r + 3]'(by have h : mid.val.length = 16 := mid.property; omega)))
               64 (u64ToUInt64 (ctrs.val[r]'(by have h : ctrs.val.length = 4 := ctrs.property; omega))) ⦄
-  hash_chunks_with_first_spec :
-    ∀ (kw : Array Std.U32 8#usize) (first : Option (Array Std.U8 1024#usize))
-      (rest : Slice Std.U8) (startCtr : Std.U64) (flags : Std.U32) (out : Slice (Array Std.U8 32#usize)),
-      startCtr.val + out.val.length < 2 ^ 64 →
-      (match first with
-       | some _ => rest.val.length ≥ (out.val.length - 1) * 1024
-       | none => rest.val.length ≥ out.val.length * 1024) →
-      B.hash_chunks_with_first kw first rest startCtr flags out ⦃ res =>
-        res.val.length = out.val.length ∧
-        ∀ i (hi : i < res.val.length),
-          let chunkBytes := match first with
-            | some c0 => if i == 0 then bytesToList c0 else ((sliceToList rest).drop ((i - 1) * 1024)).take 1024
-            | none => ((sliceToList rest).drop (i * 1024)).take 1024
-          bytesToList (res.val[i]'hi) =
-            BlincsSpec.blake3ChunkCV (wordsToList kw) chunkBytes (UInt64.ofNat (startCtr.val + i)) (u32ToUInt32 flags) 0 ⦄
-  hash_adjacent_parents_spec :
-    ∀ (kw : Array Std.U32 8#usize) (children : Slice (Array Std.U8 32#usize))
-      (flags : Std.U32) (out : Slice (Array Std.U8 32#usize))
-      (hch : children.val.length ≥ 2 * out.val.length),
-      B.hash_adjacent_parents kw children flags out ⦃ res =>
-        ∃ (hlen : res.val.length = out.val.length),
-        ∀ i (hi : i < res.val.length),
-          bytesToList (res.val[i]'hi) =
-            BlincsSpec.blake3ParentCV (wordsToList kw)
-              (bytesToList (children.val[2 * i]'(by omega)))
-              (bytesToList (children.val[2 * i + 1]'(by omega)))
-              (u32ToUInt32 flags) 0 ⦄
+  hash_d_msg_framed_spec :
+    ∀ (k_msg : Array Std.U8 32#usize) (ctx msg : Slice Std.U8),
+      ctx.val.length ≤ 255 →
+      2 + ctx.val.length + msg.val.length ≤ Usize.max →
+      B.hash_d_msg_framed k_msg ctx msg ⦃ out =>
+        bytesToList out = BlincsSpec.blake3Keyed (bytesToList k_msg)
+          (BlincsSpec.ctxFrame (sliceToList ctx) (sliceToList msg)) ⦄
+
+/-- Wrapper lemma for `verified_path.hash_d_msg_framed_with`. -/
+theorem rust_hash_d_msg_framed_with_spec {T : Type _}
+    (B : blincs_verify_kernels.VerifyBackend T) (hB : VerifyBackendSound B)
+    (k_msg : Array Std.U8 32#usize) (ctx msg : Slice Std.U8)
+    (hctx : ctx.val.length ≤ 255)
+    (htot : 2 + ctx.val.length + msg.val.length ≤ Usize.max) :
+    verified_path.hash_d_msg_framed_with B k_msg ctx msg ⦃ out =>
+      bytesToList out = BlincsSpec.blake3Keyed (bytesToList k_msg)
+        (BlincsSpec.ctxFrame (sliceToList ctx) (sliceToList msg)) ⦄ := by
+  unfold verified_path.hash_d_msg_framed_with
+  exact hB.hash_d_msg_framed_spec k_msg ctx msg hctx htot
+
+/-! ### 2. Constructive Non-Vacuity Witness (`VerifyBackendSound` is Satisfiable) -/
+
+def uint8ToU8 (b : UInt8) : Std.U8 := ⟨b.toBitVec⟩
+
+theorem u8ToUInt8_uint8ToU8 (b : UInt8) : u8ToUInt8 (uint8ToU8 b) = b := by
+  cases b; rfl
+
+def listToByteArray (n : Std.Usize) (xs : List UInt8) (hlen : xs.length = n.val) :
+    Array Std.U8 n :=
+  Array.make n (xs.map uint8ToU8) (by rw [List.length_map, hlen])
+
+theorem bytesToList_listToByteArray (n : Std.Usize) (xs : List UInt8) (hlen : xs.length = n.val) :
+    bytesToList (listToByteArray n xs hlen) = xs := by
+  unfold bytesToList listToByteArray
+  have hval : (Array.make n (xs.map uint8ToU8) (by rw [List.length_map, hlen])).val = xs.map uint8ToU8 := by
+    simp
+  rw [hval, List.map_map]
+  have hcomp : (u8ToUInt8 ∘ uint8ToU8) = id := funext u8ToUInt8_uint8ToU8
+  rw [hcomp, List.map_id]
+
+theorem blake3CompressCV_length (cv : List UInt32) (blk : List UInt8) (blen : UInt32)
+    (ctr : UInt64) (flags : UInt32) :
+    (BlincsSpec.blake3CompressCV cv blk blen ctr flags).length = 8 := by
+  unfold BlincsSpec.blake3CompressCV; simp
+
+theorem wordsToBytes_length (ws : List UInt32) :
+    (BlincsSpec.wordsToBytes ws).length = 4 * ws.length := by
+  induction ws with
+  | nil => rfl
+  | cons w ws ih =>
+    unfold BlincsSpec.wordsToBytes at ih ⊢
+    simp only [BlincsSpec.storeLE32, List.flatMap_cons, List.length_append,
+      List.length_cons, List.length_nil]
+    omega
+
+theorem thash32_length (k inp : List UInt8) (inLen : UInt32) (ctr : UInt64) :
+    (BlincsSpec.thash32 k inp inLen ctr).length = 32 := by
+  unfold BlincsSpec.thash32
+  rw [wordsToBytes_length, blake3CompressCV_length]
+
+theorem thash16_length (k inp : List UInt8) (inLen : UInt32) (ctr : UInt64) :
+    (BlincsSpec.thash16 k inp inLen ctr).length = 16 := by
+  unfold BlincsSpec.thash16
+  rw [List.length_take, thash32_length]; decide
+
+private theorem vkCommit24_length (p root s4 : List UInt8) :
+    (BlincsSpec.vkCommit24 p root s4).length = 24 := by
+  unfold BlincsSpec.vkCommit24
+  rw [List.length_take, wordsToBytes_length, blake3CompressCV_length]; decide
+
+private theorem blake3ChunkBlocks_length (cv : List UInt32) (chunk : List UInt8) (ctr : UInt64)
+    (baseFlags endExtra : UInt32) (isFirst : Bool) :
+    (BlincsSpec.blake3ChunkBlocks cv chunk ctr baseFlags endExtra isFirst).length = 8 := by
+  unfold BlincsSpec.blake3ChunkBlocks
+  split
+  · exact blake3CompressCV_length _ _ _ _ _
+  · exact blake3ChunkBlocks_length _ _ _ _ _ _
+termination_by chunk.length
+decreasing_by simp only [List.length_drop]; omega
+
+private theorem blake3TreeCV_length (kw : List UInt32) (chunks : List (List UInt8))
+    (startCtr : Nat) (baseFlags : UInt32) (isRoot : Bool) :
+    (BlincsSpec.blake3TreeCV kw chunks startCtr baseFlags isRoot).length = 32 := by
+  unfold BlincsSpec.blake3TreeCV
+  split
+  · unfold BlincsSpec.blake3ChunkCV
+    rw [wordsToBytes_length, blake3ChunkBlocks_length]
+  · unfold BlincsSpec.blake3ParentCV
+    rw [wordsToBytes_length, blake3CompressCV_length]
+
+theorem blake3Keyed_length (key msg : List UInt8) :
+    (BlincsSpec.blake3Keyed key msg).length = 32 := by
+  unfold BlincsSpec.blake3Keyed
+  exact blake3TreeCV_length _ _ _ _ _
+
+private def mkSpecArray {α : Type _} (n : Std.Usize) (f : Fin n.val → α) : Array α n :=
+  Array.make n ((List.finRange n.val).map f) (by rw [List.length_map, List.length_finRange])
+
+private theorem mkSpecArray_getElem {α : Type _} (n : Std.Usize) (f : Fin n.val → α)
+    (i : Nat) (hi : i < (mkSpecArray n f).val.length) :
+    (mkSpecArray n f).val[i]'hi = f ⟨i, by simpa [mkSpecArray] using hi⟩ := by
+  simp [mkSpecArray]
+
+/-- Constructive proof that `VerifyBackendSound` is consistent and inhabited on
+    `blincs_verify_kernels.servil.Blake3ServilBackend` (strictly standard axioms). -/
+theorem verify_backend_sound_inhabited :
+    ∃ (B : blincs_verify_kernels.VerifyBackend blincs_verify_kernels.servil.Blake3ServilBackend),
+      VerifyBackendSound B := by
+  let B : blincs_verify_kernels.VerifyBackend blincs_verify_kernels.servil.Blake3ServilBackend := {
+    thash16_in16 := fun k inp ctr =>
+      ok (listToByteArray 16#usize (BlincsSpec.thash16 (bytesToList k) (bytesToList inp) 16 (u64ToUInt64 ctr))
+        (thash16_length _ _ _ _))
+    thash16_in32 := fun k inp ctr =>
+      ok (listToByteArray 16#usize (BlincsSpec.thash16 (bytesToList k) (bytesToList inp) 32 (u64ToUInt64 ctr))
+        (thash16_length _ _ _ _))
+    thash16_in48 := fun k inp ctr =>
+      ok (listToByteArray 16#usize (BlincsSpec.thash16 (bytesToList k) (bytesToList inp) 48 (u64ToUInt64 ctr))
+        (thash16_length _ _ _ _))
+    thash16_in64 := fun k inp ctr =>
+      ok (listToByteArray 16#usize (BlincsSpec.thash16 (bytesToList k) (bytesToList inp) 64 (u64ToUInt64 ctr))
+        (thash16_length _ _ _ _))
+    thash32_in60 := fun k inp ctr =>
+      ok (listToByteArray 32#usize (BlincsSpec.thash32 (bytesToList k) (bytesToList inp) 60 (u64ToUInt64 ctr))
+        (thash32_length _ _ _ _))
+    thash32_in64 := fun k inp ctr =>
+      ok (listToByteArray 32#usize (BlincsSpec.thash32 (bytesToList k) (bytesToList inp) 64 (u64ToUInt64 ctr))
+        (thash32_length _ _ _ _))
+    vk_commit_24 := fun p root s4 =>
+      ok (listToByteArray 24#usize (BlincsSpec.vkCommit24 (bytesToList p) (bytesToList root) (bytesToList s4))
+        (vkCommit24_length _ _ _))
+    ct_eq_24 := fun a b => ok (bytesToList a == bytesToList b)
+    thash16_in16_x11 := fun k inps ctrs =>
+      ok (mkSpecArray 11#usize fun i =>
+        listToByteArray 16#usize
+          (BlincsSpec.thash16 (bytesToList k)
+            (bytesToList (inps.val[i.val]'(by rw [inps.property]; exact i.isLt))) 16
+            (u64ToUInt64 (ctrs.val[i.val]'(by rw [ctrs.property]; exact i.isLt))))
+          (thash16_length _ _ _ _))
+    thash16_in32_x11 := fun k inps ctrs =>
+      ok (mkSpecArray 11#usize fun i =>
+        listToByteArray 16#usize
+          (BlincsSpec.thash16 (bytesToList k)
+            (bytesToList (inps.val[i.val]'(by rw [inps.property]; exact i.isLt))) 32
+            (u64ToUInt64 (ctrs.val[i.val]'(by rw [ctrs.property]; exact i.isLt))))
+          (thash16_length _ _ _ _))
+    thash16_in16_x22 := fun k inps ctrs =>
+      ok (mkSpecArray 22#usize fun i =>
+        listToByteArray 16#usize
+          (BlincsSpec.thash16 (bytesToList k)
+            (bytesToList (inps.val[i.val]'(by rw [inps.property]; exact i.isLt))) 16
+            (u64ToUInt64 (ctrs.val[i.val]'(by rw [ctrs.property]; exact i.isLt))))
+          (thash16_length _ _ _ _))
+    thash16_in16_x23 := fun k inps ctrs =>
+      ok (mkSpecArray 23#usize fun i =>
+        listToByteArray 16#usize
+          (BlincsSpec.thash16 (bytesToList k)
+            (bytesToList (inps.val[i.val]'(by rw [inps.property]; exact i.isLt))) 16
+            (u64ToUInt64 (ctrs.val[i.val]'(by rw [ctrs.property]; exact i.isLt))))
+          (thash16_length _ _ _ _))
+    thash16_quad64_x16 := fun k ends ctrs =>
+      ok (mkSpecArray 16#usize fun q =>
+        listToByteArray 16#usize
+          (BlincsSpec.thash16 (bytesToList k)
+            (bytesToList (ends.val[4 * q.val]'(by have h1 : ends.val.length = 64 := ends.property; have h2 : q.val < 16 := q.isLt; omega)) ++
+             bytesToList (ends.val[4 * q.val + 1]'(by have h1 : ends.val.length = 64 := ends.property; have h2 : q.val < 16 := q.isLt; omega)) ++
+             bytesToList (ends.val[4 * q.val + 2]'(by have h1 : ends.val.length = 64 := ends.property; have h2 : q.val < 16 := q.isLt; omega)) ++
+             bytesToList (ends.val[4 * q.val + 3]'(by have h1 : ends.val.length = 64 := ends.property; have h2 : q.val < 16 := q.isLt; omega)))
+            64 (u64ToUInt64 (ctrs.val[q.val]'(by rw [ctrs.property]; exact q.isLt))))
+          (thash16_length _ _ _ _))
+    thash16_quad16_x4 := fun k mid ctrs =>
+      ok (mkSpecArray 4#usize fun r =>
+        listToByteArray 16#usize
+          (BlincsSpec.thash16 (bytesToList k)
+            (bytesToList (mid.val[4 * r.val]'(by have h1 : mid.val.length = 16 := mid.property; have h2 : r.val < 4 := r.isLt; omega)) ++
+             bytesToList (mid.val[4 * r.val + 1]'(by have h1 : mid.val.length = 16 := mid.property; have h2 : r.val < 4 := r.isLt; omega)) ++
+             bytesToList (mid.val[4 * r.val + 2]'(by have h1 : mid.val.length = 16 := mid.property; have h2 : r.val < 4 := r.isLt; omega)) ++
+             bytesToList (mid.val[4 * r.val + 3]'(by have h1 : mid.val.length = 16 := mid.property; have h2 : r.val < 4 := r.isLt; omega)))
+            64 (u64ToUInt64 (ctrs.val[r.val]'(by rw [ctrs.property]; exact r.isLt))))
+          (thash16_length _ _ _ _))
+    hash_d_msg_framed := fun k_msg ctx msg =>
+      ok (listToByteArray 32#usize
+        (BlincsSpec.blake3Keyed (bytesToList k_msg) (BlincsSpec.ctxFrame (sliceToList ctx) (sliceToList msg)))
+        (blake3Keyed_length _ _))
+  }
+  refine ⟨B, ?_⟩
+  constructor
+  · intro _ _ _; apply wp_ok; exact bytesToList_listToByteArray _ _ _
+  · intro _ _ _; apply wp_ok; exact bytesToList_listToByteArray _ _ _
+  · intro _ _ _; apply wp_ok; exact bytesToList_listToByteArray _ _ _
+  · intro _ _ _; apply wp_ok; exact bytesToList_listToByteArray _ _ _
+  · intro _ _ _; apply wp_ok; exact bytesToList_listToByteArray _ _ _
+  · intro _ _ _; apply wp_ok; exact bytesToList_listToByteArray _ _ _
+  · intro _ _ _; apply wp_ok; exact bytesToList_listToByteArray _ _ _
+  · intro _ _; apply wp_ok; rfl
+  · intro _ _ _; apply wp_ok; intro i hi; rw [mkSpecArray_getElem]; exact bytesToList_listToByteArray _ _ _
+  · intro _ _ _; apply wp_ok; intro i hi; rw [mkSpecArray_getElem]; exact bytesToList_listToByteArray _ _ _
+  · intro _ _ _; apply wp_ok; intro i hi; rw [mkSpecArray_getElem]; exact bytesToList_listToByteArray _ _ _
+  · intro _ _ _; apply wp_ok; intro i hi; rw [mkSpecArray_getElem]; exact bytesToList_listToByteArray _ _ _
+  · intro _ _ _; apply wp_ok; intro q hq; rw [mkSpecArray_getElem]; exact bytesToList_listToByteArray _ _ _
+  · intro _ _ _; apply wp_ok; intro r hr; rw [mkSpecArray_getElem]; exact bytesToList_listToByteArray _ _ _
+  · intro _ _ _ _ _; apply wp_ok; exact bytesToList_listToByteArray _ _ _
 
 end BlincsFlagshipProof

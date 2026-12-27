@@ -32,12 +32,8 @@
 mod coding;
 pub mod quorum;
 mod shape;
-pub mod verified_path;
-mod verify_core;
+mod verified_path;
 
-use blake3_servil_core::Mode;
-use blake3_servil_core::convenience::Hasher;
-use blake3_servil_core::throughput::TreeHasher;
 use core::fmt;
 use core::str::FromStr;
 
@@ -121,16 +117,14 @@ impl VerifyingKey {
 
     /// Begin streaming verification over `(ctx, message)` without buffering `message`.
     /// Validates `ctx.len() <= 255` and the full signature header upfront before hashing any bytes.
+    #[inline(always)]
     pub fn verifier<'a>(&self, ctx: &[u8], signature: &'a [u8]) -> Result<Verifier<'a>, VerifyError> {
-        if ctx.len() > MAX_CTX_LEN {
-            return Err(VerifyError::ContextTooLong);
+        match verified_path::VerifierState::<blincs_verify_kernels::DefaultStreamHasher>::new_with::<blincs_verify_kernels::DefaultVerifyBackend>(
+            &self.0, ctx, signature,
+        ) {
+            Ok(state) => Ok(Verifier { state, signature }),
+            Err(e) => Err(e),
         }
-        let hdr = verify_core::parse_and_validate_header(signature).ok_or(VerifyError::InvalidHeader)?;
-        verify_core::ensure_init();
-        let pub_th = TreeHasher::new(Mode::Keyed(&hdr.p)).on_this_core();
-        let k_msg = verify_core::derive_k_msg(&pub_th, &self.0, &hdr.r, hdr.shape, hdr.e_hi);
-        let hasher = verify_core::framed_hasher::<0>(&k_msg, ctx, None);
-        Ok(Verifier { vk: self.0, hdr, pub_th, hasher, signature })
     }
 }
 
@@ -168,10 +162,7 @@ impl fmt::Display for VerifyingKey {
 
 /// Zero-allocation streaming verifier initialized by [`VerifyingKey::verifier`].
 pub struct Verifier<'a> {
-    vk: [u8; VERIFYING_KEY_LEN],
-    hdr: verify_core::ParsedHeader,
-    pub_th: TreeHasher,
-    hasher: Hasher,
+    state: verified_path::VerifierState<blincs_verify_kernels::DefaultStreamHasher>,
     signature: &'a [u8],
 }
 
@@ -179,14 +170,13 @@ impl<'a> Verifier<'a> {
     /// Feed the next slice of message bytes into `H_MSG`.
     #[inline]
     pub fn update(&mut self, chunk: &[u8]) {
-        self.hasher.update(chunk);
+        self.state.update(chunk);
     }
 
     /// Finalize `H_MSG` and run constant-time `VerifyCore` (`H_VK` check).
+    #[inline(always)]
     pub fn verify(self) -> Result<(), VerifyError> {
-        let d_msg = *self.hasher.finalize().as_bytes();
-        let x = verify_core::derive_x(&self.pub_th, &d_msg, &self.hdr.r);
-        if verify_core::verify_core_from_x(&self.pub_th, &self.vk, &self.hdr, &x, self.signature) { Ok(()) } else { Err(VerifyError::InvalidSignature) }
+        self.state.verify_with::<blincs_verify_kernels::DefaultVerifyBackend>(self.signature)
     }
 }
 
@@ -211,8 +201,8 @@ pub mod __internal {
     pub use crate::shape::{
         T_H_SALT_IN, T_H_SALT_OUT, T_PK_SEED, T_SK_PRF, T_SK_TREE, t_fors_leaf, t_fors_node, t_fors_prf, t_ht_node, t_wots_chain, t_wots_fold, t_wots_prf,
     };
-    pub use crate::verify_core::{
-        compress_at_16, compute_vk, ct_eq, ct_eq_slice, derive_k_msg, derive_x, ensure_init, fold11, framed_hasher, hash_framed_slice,
-        parse_and_validate_header, quadfold64, verify_core_from_x, walk_ht_path,
+    pub use crate::verified_path::{
+        ParsedHeader, compute_vk_with, derive_k_msg_with, derive_x_with, fold11_with, hash_d_msg_framed_with, parse_and_validate_header, quadfold64_with,
+        reconstruct_root_from_x_with, verify_parsed_from_d_msg_with, verify_parsed_with, verify_with_backend, walk_ht_path_with,
     };
 }
