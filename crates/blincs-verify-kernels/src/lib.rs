@@ -8,7 +8,7 @@
 //!
 //! This crate previously carried a pure-Rust `PureBackend` / `PureStreamHasher` and a `pure-rust`
 //! Cargo feature. They were intentionally deleted and **must not be re-introduced**:
-//! - Per the Servil Software Factory Manual (Chapter 7: *never fall back — do it in the one and
+//! - Per the Servil Software Factory Manual (Chapter 2: *never fall back — do it in the one and
 //!   only best way, or fail-stop; define contracts to have the minimum number of useful modes*),
 //!   `blake3-servil-core` runs its verified assembly kernels on supported targets or refuses
 //!   unlisted targets at build time, with zero portable Rust fallback.
